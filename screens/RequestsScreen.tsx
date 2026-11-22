@@ -3,6 +3,7 @@ import { StatusBar } from 'expo-status-bar';
 import { useMemo, useState, useEffect, useRef } from 'react';
 import { useIsRestoring } from '@tanstack/react-query';
 import { createRequestCalendarScopeGuard, requestCalendarScope, requestCalendarMutationContext, resolveScopedSelection, reconcileRequestCalendar } from '../lib/requestCalendarReconciliation.js';
+import { formatRequestDate } from '../lib/requestDate.js';
 import { useTranslation } from 'react-i18next';
 import { useTheme } from '../contexts/ThemeContext';
 import { useSubscription } from '../contexts/SubscriptionContext';
@@ -110,6 +111,8 @@ export default function RequestsScreen({ onNavigate, onPrevious, onNext }: Reque
   const requestScopeCurrent = scopeGuard.isCurrent(requestOpening.current?.origin);
   const selectedRequest = resolveScopedSelection(requestSnapshot, requestsQuery.data, requestsAuthoritative && !isRestoring, requestScopeCurrent);
   const requestActionable = !!selectedRequest && requestScopeCurrent && requestsAuthoritative && !isRestoring;
+
+  const selectedRequestedDate = formatRequestDate(selectedRequest?.requestedDate);
 
   useEffect(() => {
     if (requestSnapshot && !selectedRequest) {
@@ -350,6 +353,7 @@ export default function RequestsScreen({ onNavigate, onPrevious, onNext }: Reque
     const typeConfig = getTypeConfig(request.type);
     const statusConfig = getStatusConfig(request.status);
     const unreadCount = (unreadCounts as any)[request.id] || 0;
+    const requestedDate = formatRequestDate(request.requestedDate);
 
     return (
       <TouchableOpacity
@@ -379,11 +383,11 @@ export default function RequestsScreen({ onNavigate, onPrevious, onNext }: Reque
 
         <View style={styles.requestMeta}>
           <Text style={styles.requestAuthor}>👤 {request.requesterName || t('common.unknown')}</Text>
-          {request.requestedDate && (
+          {requestedDate ? (
             <Text style={styles.requestDate}>
-              📅 {format(new Date(request.requestedDate), 'dd/MM/yyyy HH:mm', { locale: getLocale() })}
+              📅 {requestedDate}
             </Text>
-          )}
+          ) : null}
         </View>
 
         <Text style={styles.requestTime}>
@@ -656,14 +660,14 @@ export default function RequestsScreen({ onNavigate, onPrevious, onNext }: Reque
                       <Text style={styles.detailLabel}>{t('requests.author')} :</Text>
                       <Text style={styles.detailValue}>{selectedRequest.requesterName}</Text>
                     </View>
-                    {selectedRequest.requestedDate && (
+                    {selectedRequestedDate ? (
                       <View style={styles.detailRow}>
                         <Text style={styles.detailLabel}>{t('requests.requestedDate')} :</Text>
                         <Text style={styles.detailValue}>
-                          {format(new Date(selectedRequest.requestedDate), 'dd/MM/yyyy HH:mm', { locale: getLocale() })}
+                          {selectedRequestedDate}
                         </Text>
                       </View>
-                    )}
+                    ) : null}
                     {selectedRequest.description && (
                       <View style={styles.detailDescriptionContainer}>
                         <Text style={styles.detailLabel}>{t('requests.description')} :</Text>

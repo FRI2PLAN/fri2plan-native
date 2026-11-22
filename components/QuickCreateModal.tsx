@@ -20,6 +20,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { createNoteScopeGuard, noteScope, noteListKey } from '../lib/noteScope';
 import type { NoteScopeToken } from '../lib/noteScope';
 import { createRequestCalendarScopeGuard, requestCalendarScope, requestCalendarMutationContext, reconcileRequestCalendar } from '../lib/requestCalendarReconciliation.js';
+import { formatRequestDate } from '../lib/requestDate.js';
 
 export type QuickCreateType = 'event' | 'task' | 'note' | 'expense' | 'request';
 
@@ -909,7 +910,7 @@ export default function QuickCreateModal({ visible, type, onClose, initialDate }
                   if (Platform.OS === 'ios') { setDatePickerTarget('request'); setTempDateValue(requestDate || new Date()); setShowDatePickerModal(true); }
                   else setShowRequestDatePicker(true);
                 }}>
-                  <Text style={styles.dateBtnText}>📅 {requestDate ? format(requestDate, 'dd/MM/yyyy') : t('requests.selectDate')}</Text>
+                  <Text style={styles.dateBtnText}>📅 {formatRequestDate(requestDate) || t('requests.selectDate')}</Text>
                 </TouchableOpacity>
                 {Platform.OS === 'android' && showRequestDatePicker && (
                   <DateTimePicker
