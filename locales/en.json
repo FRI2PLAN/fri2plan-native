@@ -1534,5 +1534,20 @@
     "premiumModuleBtn": "Upgrade to Premium",
     "freeLimits": "Free plan limits",
     "freeLimitsDesc": "5 tasks · 5 notes · 20 items · 2 members · 7 days message history"
+  },
+  "eventParticipants": {
+    "title": "Participants",
+    "defaultHelp": "You are selected when the form opens. You can deselect yourself.",
+    "privateHelp": "Private: only the creator can participate.",
+    "required": "Select at least one authorized active member before saving.",
+    "unavailable": "Members unavailable. Try again after loading.",
+    "unknown": "Participants are not available yet.",
+    "none": "No participants",
+    "createdBy": "Created by {{name}}",
+    "readOnly": "Automatic selection, read-only.",
+    "selectMember": "Select {{name}}",
+    "people": "Participants: {{names}}",
+    "requestOrigin": "Request by {{name}}",
+    "requestApproved": "Approved request by {{name}}"
   }
 }

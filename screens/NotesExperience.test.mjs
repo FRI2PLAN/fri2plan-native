@@ -92,9 +92,19 @@ describe('Notes — structure de l’expérience isolée', () => {
   });
 
   it('maintient les autres mutations quick-create/preload sans scope Notes', () => {
-    for (const name of ['events', 'tasks']) {
-      expect(quick).toContain(`utils.${name}.list.invalidate(); handleClose();`);
+    const eventMutation = between(quick, 'const createEvent =', 'const createTask =');
+    expect(eventMutation).toContain('onMutate: (variables: any) => requestCalendarMutationContext(eventActionOrigins, variables, requestGuard)');
+    const eventSuccess = between(eventMutation, 'onSuccess:', 'onError:');
+    const eventError = eventMutation.slice(eventMutation.indexOf('onError:'));
+    for (const callback of [eventSuccess, eventError]) {
+      expect(callback).toContain('if (!requestGuard.isCurrent(context?.origin)) return;');
+      expect(callback).toContain('await reconcileRequestCalendar(utils, context.origin, (origin: any) => requestGuard.isCurrent(origin), { eventsOnly: true });');
+      expect(callback.indexOf('if (!requestGuard.isCurrent(context?.origin)) return;')).toBeLessThan(callback.indexOf('if (eventOpening.current === context)'));
     }
+    expect(eventSuccess).toContain('if (eventOpening.current === context) handleClose();');
+    expect(eventError).toContain("if (eventOpening.current === context) Alert.alert(t('common.error'), e.message || t('calendar.saveError'));");
+    expect(eventMutation).not.toMatch(/noteScope|noteGuard|notes\./);
+    expect(quick).toContain('utils.tasks.list.invalidate(); handleClose();');
     const requestMutation = between(quick, 'const createRequest =', 'const isPending =');
     expect(requestMutation).toContain('reconcileRequestCalendar(utils, context.origin');
     expect(requestMutation).toContain('requestGuard.isCurrent(context?.origin)');

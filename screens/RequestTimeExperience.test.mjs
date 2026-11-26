@@ -5,6 +5,7 @@ import { format } from 'date-fns';
 import * as requestDates from '../lib/requestDate.js';
 import { prepareCalendarEvents } from '../lib/calendarViewModel.js';
 import * as reconciliation from '../lib/requestCalendarReconciliation.js';
+import * as participants from '../lib/eventParticipants.js';
 
 // Même technique que RequestCalendarReconciliation.test.mjs : expressions/handlers
 // TSX réels compilés par l’AST, bindings mémoire seulement, sans montage RN/API.
@@ -96,7 +97,7 @@ function calendarEdit(event, iso) {
   const utils = { events: { list: { getData: () => cache.rows, setData: (_input, update) => { cache.rows = update(cache.rows); }, queryOptions: () => ({ queryKey: ['events.list'] }) } } };
   const local = new Date(iso), end = new Date(local.getTime() + 60 * 60 * 1000);
   const run = handler('Calendar', 'handleUpdateEvent', {
-    ...reconciliation, ...requestDates, format, scopeGuard: { isCurrent: value => value === origin }, eventOpening: { current: opening }, eventOpeningSequence: { current: 1 }, eventActionable: true,
+    ...reconciliation, ...participants, ...requestDates, format, participantDraft: { current: { opening, ids: null, dirty: false } }, eventActionOrigins: new WeakMap(), participantMembersReady: true, editParticipantMembers: [], memberById: new Map(), scopeGuard: { isCurrent: value => value === origin }, eventOpening: { current: opening }, eventOpeningSequence: { current: 1 }, eventActionable: true,
     selectedEvent: event, eventDate: local, startTimeDate: local, endTimeDate: end,
     formData: { title: 'Edited fixture', description: '', category: 'outing', recurrence: 'none', reminder: '25', isPrivate: false },
     updateEvent: { isPending: false, mutate }, deleteEvent: { isPending: false }, calendarUtils: utils, eventQueryClient: { getQueryState: () => ({ dataUpdateCount: 1 }) },

@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { useTheme } from '../contexts/ThemeContext';
 import MemberAvatar from './MemberAvatar';
 import { getMemberTaskSummary } from '../lib/dashboardTaskSummary.js';
+import { isEventParticipant } from '../lib/eventParticipants.js';
 
 interface MemberSummaryModalProps {
   member: any | null;
@@ -42,7 +43,7 @@ export function getMemberDailySummary(memberId: number | string | undefined, tas
   const memberTasks = taskSummary.scheduledTasks
     .sort((first, second) => Number(first.memberStatus === 'completed') - Number(second.memberStatus === 'completed'));
   const memberEvents = (events || [])
-    .filter((event) => hasSameId(event.userId) && isToday(event.startDate, today, !!event.isUtc))
+    .filter((event) => isEventParticipant(event, memberId) && isToday(event.startDate, today, !!event.isUtc))
     .sort((first, second) => (parseLocalDate(first.startDate, !!first.isUtc)?.getTime() || 0) - (parseLocalDate(second.startDate, !!second.isUtc)?.getTime() || 0));
 
   return {

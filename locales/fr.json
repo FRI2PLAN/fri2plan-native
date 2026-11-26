@@ -1534,5 +1534,20 @@
     "premiumModuleBtn": "Passer au Premium",
     "freeLimits": "Limites du plan gratuit",
     "freeLimitsDesc": "5 tâches · 5 notes · 20 articles · 2 membres · 7 jours d'historique messages"
+  },
+  "eventParticipants": {
+    "title": "Participants",
+    "defaultHelp": "Vous êtes précoché à l’ouverture. Vous pouvez vous décocher.",
+    "privateHelp": "Privé : seul le créateur peut participer.",
+    "required": "Sélectionnez au moins un membre actif autorisé avant d’enregistrer.",
+    "unavailable": "Membres indisponibles. Réessayez après le chargement.",
+    "unknown": "Participants non encore disponibles.",
+    "none": "Aucun participant",
+    "createdBy": "Créé par {{name}}",
+    "readOnly": "Sélection automatique, en lecture seule.",
+    "selectMember": "Sélectionner {{name}}",
+    "people": "Participants : {{names}}",
+    "requestOrigin": "Requête de {{name}}",
+    "requestApproved": "Requête acceptée de {{name}}"
   }
 }

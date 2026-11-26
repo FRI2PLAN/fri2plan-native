@@ -1534,5 +1534,20 @@
     "premiumModuleBtn": "Zu Premium wechseln",
     "freeLimits": "Limits des kostenlosen Plans",
     "freeLimitsDesc": "5 Aufgaben · 5 Notizen · 20 Artikel · 2 Mitglieder · 7 Tage Nachrichtenverlauf"
+  },
+  "eventParticipants": {
+    "title": "Teilnehmende",
+    "defaultHelp": "Beim Öffnen sind Sie vorausgewählt. Sie können sich abwählen.",
+    "privateHelp": "Privat: Nur die erstellende Person kann teilnehmen.",
+    "required": "Wählen Sie vor dem Speichern mindestens ein berechtigtes aktives Mitglied.",
+    "unavailable": "Mitglieder nicht verfügbar. Versuchen Sie es nach dem Laden erneut.",
+    "unknown": "Teilnehmende sind noch nicht verfügbar.",
+    "none": "Keine Teilnehmenden",
+    "createdBy": "Erstellt von {{name}}",
+    "readOnly": "Automatische Auswahl, schreibgeschützt.",
+    "selectMember": "{{name}} auswählen",
+    "people": "Teilnehmende: {{names}}",
+    "requestOrigin": "Anfrage von {{name}}",
+    "requestApproved": "Genehmigte Anfrage von {{name}}"
   }
 }

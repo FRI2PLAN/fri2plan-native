@@ -14,14 +14,16 @@ import { format, startOfMonth, endOfMonth, eachDayOfInterval, isSameDay, isSameM
 import { fr, de, enUS, es, it } from 'date-fns/locale';
 import { trpc } from '../lib/trpc';
 import { useIsRestoring, useQueryClient } from '@tanstack/react-query';
-import { createRequestCalendarScopeGuard, requestCalendarScope, resolveScopedSelection, isEventNotFound, rollbackEventUpdate, rollbackEventDelete, reconcileRequestCalendar } from '../lib/requestCalendarReconciliation.js';
+import { createRequestCalendarScopeGuard, requestCalendarScope, requestCalendarMutationContext, resolveScopedSelection, isEventNotFound, rollbackEventUpdate, rollbackEventDelete, reconcileRequestCalendar } from '../lib/requestCalendarReconciliation.js';
 import { useAuth } from '../contexts/AuthContext';
 import { useFamily } from '../contexts/FamilyContext';
 import { useSubscription } from '../contexts/SubscriptionContext';
-import QuickCreateModal from '../components/QuickCreateModal';
+import QuickCreateModal, { EventReminderField } from '../components/QuickCreateModal';
 import MemberAvatar from '../components/MemberAvatar';
 import { hasNativeRecurrence } from '../lib/eventRecurrence.js';
 import { parseCalendarLocalDate as parseLocalDate, prepareCalendarEvents, buildCalendarDayIndex, buildCalendarAgenda, getCalendarDayKey } from '../lib/calendarViewModel.js';
+import { EventParticipantPicker, EventParticipantRow, EventRequestOrigin } from '../components/EventParticipants';
+import { activeParticipantMembers, getEventParticipantIds, normalizeParticipantUserIds, validateParticipantSelection, eventParticipantsReadOnly, participantSelectionProjection } from '../lib/eventParticipants.js';
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 const GOOGLE_OAUTH_PENDING_SESSION_KEY = 'googleOAuthPendingSessionId';
 
@@ -33,8 +35,6 @@ const EVENT_CATEGORIES = [
   { value: 'sport', label: 'Sport', labelEn: 'Sport', labelDe: 'Sport', icon: '⚽', color: '#10b981' },
   { value: 'other', label: 'Autre', labelEn: 'Other', labelDe: 'Andere', icon: '📅', color: '#6b7280' },
 ];
-
-// REMINDER_OPTIONS est généré dynamiquement dans le composant via useTranslation()
 
 // Boutons icônes pour les modaux
 const ModalIconButton = ({
@@ -74,15 +74,6 @@ interface CalendarScreenProps {
 export default function CalendarScreen({ onNavigate, onPrevious, onNext }: CalendarScreenProps) {
   const { t, i18n } = useTranslation();
   const { isDark } = useTheme();
-  const REMINDER_OPTIONS = [
-    { value: '5', label: t('calendar.reminder5min') },
-    { value: '15', label: t('calendar.reminder15min') },
-    { value: '30', label: t('calendar.reminder30min') },
-    { value: '60', label: t('calendar.reminder1h') },
-    { value: '120', label: t('calendar.reminder2h') },
-    { value: '1440', label: t('calendar.reminder1d') },
-    { value: '10080', label: t('calendar.reminder1w') },
-  ];
   const styles = useMemo(() => getStyles(isDark), [isDark]);
   const { user } = useAuth();
   const { activeFamilyId: ctxFamilyId, isReady, isCircleTransitioning } = useFamily();
@@ -95,10 +86,11 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
   const isFree = !hasPremium && !isTrialActive;
   const { data: families } = trpc.family.list.useQuery();
   const activeFamily = ctxFamilyId ? (families as any[])?.find((f: any) => f.id === ctxFamilyId) ?? families?.[0] : families?.[0];
-  const { data: familyMembers = [] } = trpc.family.members.useQuery(
-    { familyId: activeFamily?.id || 0 },
-    { enabled: !!activeFamily }
+  const familyMembersQuery = trpc.family.members.useQuery(
+    { familyId: ctxFamilyId || 0 },
+    { enabled: !!scopeToken }
   );
+  const familyMembers = familyMembersQuery.data || [];
   // Le carrousel conserve brièvement les pages voisines montées lors d’un changement
   // de cercle. Cette liste protège le filtre Calendrier d’une réponse transitoire
   // contenant le même compte dans l’ancien et le nouveau cercle.
@@ -113,6 +105,9 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
   }, [familyMembers]);
   const getMemberById = (userId: number | null | undefined) =>
     userId ? uniqueFamilyMembers.find((member: any) => member.id === userId) || null : null;
+  const memberById = useMemo(() => new Map(uniqueFamilyMembers.map((member: any) => [member.id, member])), [uniqueFamilyMembers]);
+  const participantMembersReady = !!scopeToken && familyMembersQuery.isSuccess && !familyMembersQuery.isFetching && !familyMembersQuery.isPlaceholderData;
+  const participantMembers = participantMembersReady ? activeParticipantMembers(uniqueFamilyMembers) : [];
   // Rappel par défaut depuis les préférences utilisateur
   const { data: userSettings } = (trpc.settings as any).get?.useQuery?.(undefined) || { data: null };
   const defaultReminderMinutes = (userSettings as any)?.eventReminderMinutes ?? 15;
@@ -134,6 +129,18 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
   const eventOpening = useRef<any>(null);
   const eventOpeningSequence = useRef(0);
   const editCleanupTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const eventActionOrigins = useRef(new WeakMap<object, any>()).current;
+  const createOpening = useRef<any>(null);
+  const [createParticipantIds, setCreateParticipantIds] = useState<number[]>([]);
+  useEffect(() => {
+    if (createModalOpen && !createOpening.current && scopeToken) {
+      createOpening.current = { origin: scopeToken };
+      setCreateParticipantIds([scopeToken.userId]);
+    } else if (createModalOpen && createOpening.current && !scopeGuard.isCurrent(createOpening.current.origin)) {
+      createOpening.current = null; setCreateParticipantIds([]); setCreateModalOpen(false);
+    }
+    if (!createModalOpen) { createOpening.current = null; setCreateParticipantIds([]); }
+  }, [createModalOpen, scopeToken]);
   const [googleCalendarModal, setGoogleCalendarModal] = useState(false);
   const [googleCalendars, setGoogleCalendars] = useState<any[]>([]);
   const [googleCalendarLoading, setGoogleCalendarLoading] = useState(false);
@@ -525,6 +532,13 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
     recurrence: 'none',
     reminder: defaultReminderStr,
     isPrivate: false});
+  const [participantIds, setParticipantIds] = useState<number[] | null>(null);
+  const participantDraft = useRef<any>({ opening: null, ids: null, dirty: false });
+  const handleParticipantChange = (ids: number[]) => {
+    if (!scopeGuard.isCurrent(eventOpening.current?.origin) || participantDraft.current.opening !== eventOpening.current || eventParticipantsReadOnly(selectedEvent)) return;
+    participantDraft.current = { opening: eventOpening.current, ids: normalizeParticipantUserIds(ids), dirty: true };
+    setParticipantIds(participantDraft.current.ids);
+  };
   // Pickers date/heure
   const [eventDate, setEventDate] = useState(new Date());
   const [startTimeDate, setStartTimeDate] = useState(() => { const d = new Date(); d.setHours(9, 0, 0, 0); return d; });
@@ -536,7 +550,6 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
   const [tempTimeValue, setTempTimeValue] = useState(new Date());
   const [timePickerTarget, setTimePickerTarget] = useState<'start' | 'end'>('start');
   const [showCategoryDropdown, setShowCategoryDropdown] = useState(false);
-  const [showReminderDropdown, setShowReminderDropdown] = useState(false);
   const [showRecurrenceDropdown, setShowRecurrenceDropdown] = useState(false);
 
   // Met à jour le rappel par défaut quand les settings arrivent (userSettings est null au montage)
@@ -586,6 +599,22 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
   useEffect(() => {
     if (eventSnapshot && !selectedEvent && eventOpening.current) closeEditModal();
   }, [scopeToken, selectedEvent, eventSnapshot]);
+  // Late legacy projection may fill an untouched unknown draft exactly once.
+  useEffect(() => {
+    const draft = participantDraft.current;
+    if (!eventActionable || draft.opening !== eventOpening.current || draft.dirty || draft.ids !== null) return;
+    const ids = getEventParticipantIds(selectedEvent);
+    if (ids !== null) { participantDraft.current = { ...draft, ids }; setParticipantIds(ids); }
+  }, [eventActionable, selectedEvent]);
+  const participantsReadOnly = eventParticipantsReadOnly(selectedEvent);
+  const editParticipantMembers = formData.isPrivate && selectedEvent?.userId === scopeToken?.userId
+    ? [{ ...user, status: 'active' }] : participantMembers;
+  const handleEventPrivateChange = () => {
+    if (!eventActionable || participantsReadOnly) return;
+    const value = !formData.isPrivate;
+    setFormData(previous => ({ ...previous, isPrivate: value }));
+    if (value) handleParticipantChange([selectedEvent.userId]);
+  };
   useEffect(() => () => { if (editCleanupTimer.current) clearTimeout(editCleanupTimer.current); }, []);
   const preparedEvents = useMemo(
     () => prepareCalendarEvents(eventsQuery.data || []),
@@ -600,8 +629,13 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
   const refetch = eventsQuery.refetch;
 
   const createEvent = trpc.events.create.useMutation();
+  const createManualEvent = trpc.events.create.useMutation({
+    onMutate: (variables: any) => requestCalendarMutationContext(eventActionOrigins, variables, scopeGuard),
+  });
   const createImportNotification = (trpc as any).notifications.createForSelf.useMutation();
-  const updateEvent = trpc.events.update.useMutation();
+  const updateEvent = trpc.events.update.useMutation({
+    onMutate: (variables: any) => requestCalendarMutationContext(eventActionOrigins, variables, scopeGuard),
+  });
   const deleteEvent = trpc.events.delete.useMutation();
 
   // ─── Abonnements calendrier ────────────────────────────────────────────────
@@ -938,6 +972,11 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
   };
 
   const handleCreateEvent = async () => {
+    const opening = createOpening.current;
+    if (!scopeGuard.isCurrent(opening?.origin) || createManualEvent.isPending) return;
+    if (!participantMembersReady || !validateParticipantSelection(createParticipantIds, participantMembers, opening.origin.userId, formData.isPrivate)) {
+      Alert.alert(t('common.error'), t('eventParticipants.required')); return;
+    }
     try {
       const dateStr = format(eventDate, 'yyyy-MM-dd');
       const startDateTime = new Date(`${dateStr}T${format(startTimeDate, 'HH:mm')}:00`);
@@ -957,6 +996,9 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
         reminderMinutes: parseInt(formData.reminder),
         isPrivate: formData.isPrivate ? 1 : 0,
         isUtc: 1,
+        participantUserIds: normalizeParticipantUserIds(createParticipantIds),
+        familyId: opening.origin.familyId,
+        expectedUserId: opening.origin.userId,
       };
       const optimisticId = -Date.now();
       const optimisticEvent = {
@@ -964,6 +1006,7 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
         familyId: activeFamily?.id,
         userId: user?.id,
         ...payload,
+        ...participantSelectionProjection(null, payload.participantUserIds, memberById),
         endDate: endDateUtc,
         createdAt: new Date().toISOString(),
         optimistic: true,
@@ -974,14 +1017,17 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
       ]);
       setCreateModalOpen(false);
       resetForm();
-      createEvent.mutate(payload, {
+      eventActionOrigins.set(payload, opening);
+      createManualEvent.mutate(payload, {
         onSuccess: (result) => {
+          if (!scopeGuard.isCurrent(opening.origin)) return;
           calendarUtils.events.list.setData(undefined, (previous: any[] | undefined) => previous?.map(event =>
             event.id === optimisticId ? { ...event, id: result.eventId, optimistic: false } : event,
           ));
-          calendarUtils.events.list.invalidate();
+          void revalidateEvents(opening.origin);
         },
         onError: (error: any) => {
+          if (!scopeGuard.isCurrent(opening.origin)) return;
           calendarUtils.events.list.setData(undefined, (previous: any[] | undefined) => previous?.filter(event => event.id !== optimisticId));
           Alert.alert('Erreur', error?.message || 'Impossible de créer l’événement.');
         },
@@ -996,6 +1042,14 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
     const opening = eventOpening.current;
     const origin = opening.origin;
     const eventId = selectedEvent.id;
+    const draft = participantDraft.current;
+    const replaceParticipants = draft.opening === opening && draft.dirty && !eventParticipantsReadOnly(selectedEvent);
+    if (draft.opening === opening && draft.ids !== null && !draft.ids.length && !eventParticipantsReadOnly(selectedEvent)) {
+      Alert.alert(t('common.error'), t('eventParticipants.required')); return;
+    }
+    if (replaceParticipants && (!participantMembersReady || !validateParticipantSelection(draft.ids, editParticipantMembers, selectedEvent.userId, formData.isPrivate))) {
+      Alert.alert(t('common.error'), t('eventParticipants.required')); return;
+    }
     try {
       const dateStr = format(eventDate, 'yyyy-MM-dd');
       const startDateTime = new Date(`${dateStr}T${format(startTimeDate, 'HH:mm')}:00`);
@@ -1017,19 +1071,23 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
         reminderMinutes: parseInt(formData.reminder),
         isPrivate: formData.isPrivate ? 1 : 0,
         isUtc: 1,
+        familyId: origin.familyId,
+        expectedUserId: origin.userId,
+        ...(replaceParticipants ? { participantUserIds: normalizeParticipantUserIds(draft.ids) } : {}),
       };
       const previousEvent = calendarUtils.events.list.getData(undefined)?.find((event: any) => event.id === eventId);
       if (!previousEvent || !scopeGuard.isCurrent(origin) || eventOpening.current !== opening) return;
       let optimisticEvent: any;
       calendarUtils.events.list.setData(undefined, (previous: any[] | undefined) => previous?.map(event => {
         if (event.id !== eventId) return event;
-        optimisticEvent = { ...event, ...payload, endDate: endDateUtc };
+        optimisticEvent = { ...event, ...payload, ...(replaceParticipants ? participantSelectionProjection(event, draft.ids, memberById) : {}), endDate: endDateUtc };
         return optimisticEvent;
       }));
       // Capture the actual cache object (TanStack may structurally share data).
       optimisticEvent = calendarUtils.events.list.getData(undefined)?.find((event: any) => event.id === eventId);
       const optimisticRevision = eventQueryClient.getQueryState(calendarUtils.events.list.queryOptions(undefined).queryKey)?.dataUpdateCount;
       const closedOpening = closeEditModal();
+      eventActionOrigins.set(payload, opening);
       updateEvent.mutate(payload, {
         onSuccess: async () => {
           if (!scopeGuard.isCurrent(origin)) return;
@@ -1105,12 +1163,13 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
 
   const resetForm = () => {
     setFormData({ title: '', description: '', startTime: '09:00', endTime: '10:00', category: 'other', recurrence: 'none', reminder: defaultReminderStr, isPrivate: false });
+    participantDraft.current = { opening: null, ids: null, dirty: false }; setParticipantIds(null);
     const now = new Date();
     setEventDate(selectedDate);
     const s = new Date(selectedDate); s.setHours(9, 0, 0, 0); setStartTimeDate(s);
     const e = new Date(selectedDate); e.setHours(10, 0, 0, 0); setEndTimeDate(e);
     setShowDatePicker(false); setShowTimePicker(false);
-    setShowCategoryDropdown(false); setShowReminderDropdown(false); setShowRecurrenceDropdown(false);
+    setShowCategoryDropdown(false); setShowRecurrenceDropdown(false);
   };
 
   // La fermeture doit rendre le calendrier tout de suite. Le reset du formulaire
@@ -1141,6 +1200,9 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
     if (editCleanupTimer.current) { clearTimeout(editCleanupTimer.current); editCleanupTimer.current = null; }
     const opening = { origin: scopeToken, eventId: event.id, opening: ++eventOpeningSequence.current };
     eventOpening.current = opening;
+    const currentEvent = eventsQuery.data?.find((row: any) => row.id === event.id) || event;
+    const ids = getEventParticipantIds(currentEvent);
+    participantDraft.current = { opening, ids, dirty: false }; setParticipantIds(ids);
     setSelectedEvent(event);
     setEditModalOpen(true);
     // Open immediately, then fill the fields at the next frame, guarded against
@@ -1431,11 +1493,10 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
                               </View>
                             )}
                             {event.isPrivate ? <Text style={styles.privateIcon}>🔒</Text> : null}
-                            {!(event as any).calendarSubscriptionId && (event as any).userId && (
-                              <MemberAvatar member={getMemberById((event as any).userId)} size={16} />
-                            )}
+                            <EventParticipantRow event={event} memberById={memberById} size={16} isDark={isDark} />
                           </View>
                           <Text style={styles.eventTitle}>{event.title}</Text>
+                          <EventRequestOrigin event={event} isDark={isDark} />
                           {desc && !isEventPast ? <Text style={styles.eventDescription} numberOfLines={1}>{desc}</Text> : null}
                         </View>
                       </TouchableOpacity>
@@ -1486,11 +1547,10 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
                             <Text style={styles.agendaEventIcon}>{category.icon}</Text>
                             <Text style={styles.agendaEventTime}>{format(eventDate, 'HH:mm')}</Text>
                             {event.isPrivate ? <Text style={styles.agendaPrivateIcon}>🔒</Text> : null}
-                            {!(event as any).calendarSubscriptionId && (event as any).userId && (
-                              <MemberAvatar member={getMemberById((event as any).userId)} size={18} />
-                            )}
+                            <EventParticipantRow event={event} memberById={memberById} size={18} isDark={isDark} />
                           </View>
                           <Text style={styles.agendaEventTitle}>{event.title}</Text>
+                          <EventRequestOrigin event={event} isDark={isDark} />
                           {desc ? <Text style={styles.agendaEventDescription}>{desc}</Text> : null}
                         </View>
                       </TouchableOpacity>
@@ -1557,9 +1617,8 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
                               <Text style={styles.weekEventIcon}>{category.icon}</Text>
                               <Text style={styles.weekEventTitle} numberOfLines={1}>{event.title}</Text>
                               <Text style={styles.weekEventTime}>{format(getEventStart(event), 'HH:mm')}</Text>
-                              {!(event as any).calendarSubscriptionId && (event as any).userId && (
-                                <MemberAvatar member={getMemberById((event as any).userId)} size={12} />
-                              )}
+                              <EventParticipantRow event={event} memberById={memberById} size={12} max={2} isDark={isDark} />
+                              <EventRequestOrigin event={event} isDark={isDark} />
                             </TouchableOpacity>
                           );
                         })}
@@ -1615,10 +1674,9 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
                               <Text style={styles.dayEventIcon}>{category.icon}</Text>
                               <Text style={styles.dayEventTitle} numberOfLines={1}>{event.title}</Text>
                               {event.isPrivate ? <Text style={styles.dayEventPrivate}>🔒</Text> : null}
-                              {!(event as any).calendarSubscriptionId && (event as any).userId && (
-                                <MemberAvatar member={getMemberById((event as any).userId)} size={18} />
-                              )}
+                              <EventParticipantRow event={event} memberById={memberById} size={18} isDark={isDark} />
                             </View>
+                            <EventRequestOrigin event={event} isDark={isDark} />
                             {desc && durationMinutes > 30 ? (
                               <Text style={styles.dayEventDescription} numberOfLines={2}>{desc}</Text>
                             ) : null}
@@ -1653,6 +1711,21 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
           <View style={styles.modalContent}>
             <Text style={styles.modalTitle}>{t('common.edit') || 'Modifier'}</Text>
             <ScrollView style={styles.modalForm} keyboardShouldPersistTaps="handled">
+              <Text style={styles.label}>{t('eventParticipants.title')}</Text>
+              <EventParticipantRow event={selectedEvent} memberById={memberById} showNames size={28} isDark={isDark} />
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginVertical: 8 }}>
+                <MemberAvatar member={getMemberById(selectedEvent?.userId)} size={22} />
+                <Text style={styles.label}>{t('eventParticipants.createdBy', { name: getMemberById(selectedEvent?.userId)?.name || t('common.unknown') })}</Text>
+              </View>
+              <EventRequestOrigin event={selectedEvent} isDark={isDark} />
+              {participantsReadOnly ? <Text style={styles.label}>{t('eventParticipants.readOnly')}</Text> : participantIds === null ? (
+                <Text style={styles.label}>{t('eventParticipants.unknown')}</Text>
+              ) : (
+                <EventParticipantPicker members={eventScopeCurrent ? editParticipantMembers : []} selectedIds={eventScopeCurrent ? participantIds || [] : []} onChange={handleParticipantChange}
+                  authorId={selectedEvent?.userId} isPrivate={!!formData.isPrivate} isDark={isDark}
+                  disabled={!eventActionable || participantIds === null || updateEvent.isPending || deleteEvent.isPending}
+                  loading={familyMembersQuery.isLoading || familyMembersQuery.isFetching} unavailable={!participantMembersReady || participantIds === null} />
+              )}
               {/* Titre */}
               <Text style={styles.label}>{t('common.title') || 'Titre'}</Text>
               <TextInput style={styles.input} value={formData.title} onChangeText={text => setFormData(p => ({ ...p, title: text }))} placeholderTextColor={isDark ? '#6b7280' : '#9ca3af'} />
@@ -1699,13 +1772,9 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
                 <Text style={styles.dropdownTriggerText}>🕐 {format(endTimeDate, 'HH:mm')}</Text>
               </TouchableOpacity>
               {/* Rappel — Dropdown */}
-              <Text style={styles.label}>{t('calendar.reminder') || 'Rappel'}</Text>
-              <TouchableOpacity style={[styles.input, styles.dropdownTrigger]} onPress={() => setShowReminderDropdown(true)}>
-                <Text style={styles.dropdownTriggerText}>🔔 {REMINDER_OPTIONS.find(o => o.value === formData.reminder)?.label || '15 min'}</Text>
-                <Text style={styles.dropdownChevron}>▼</Text>
-              </TouchableOpacity>
+              <EventReminderField key={eventOpening.current?.opening || 'closed'} value={formData.reminder} onChange={value => setFormData(previous => ({ ...previous, reminder: value }))} isDark={isDark} />
               {/* Privé */}
-              <TouchableOpacity style={styles.checkboxRow} onPress={() => setFormData(p => ({ ...p, isPrivate: !p.isPrivate }))}>
+              <TouchableOpacity style={styles.checkboxRow} disabled={!eventActionable || participantsReadOnly} onPress={handleEventPrivateChange}>
                 <View style={[styles.checkbox, formData.isPrivate && styles.checkboxChecked]}>
                   {formData.isPrivate ? <Text style={styles.checkmark}>✓</Text> : null}
                 </View>
@@ -1807,8 +1876,10 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
                           </View>
                         )}
                         {event.isPrivate ? <Text style={styles.dropdownPrivateIcon}>🔒</Text> : null}
+                        <EventParticipantRow event={event} memberById={memberById} size={18} isDark={isDark} />
                       </View>
                       <Text style={styles.dropdownEventTitle}>{event.title}</Text>
+                      <EventRequestOrigin event={event} isDark={isDark} />
                       {desc && !isDropPast ? <Text style={styles.dropdownEventDescription} numberOfLines={1}>{desc}</Text> : null}
                     </View>
                   </TouchableOpacity>
@@ -2183,25 +2254,6 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
               >
                 <Text style={styles.pickerOptionText}>{cat.icon} {getCategoryLabel(cat)}</Text>
                 {formData.category === cat.value && <Text style={{ color: cat.color, fontSize: 18 }}>✓</Text>}
-              </TouchableOpacity>
-            ))}
-          </View>
-        </TouchableOpacity>
-      </Modal>
-
-      {/* ── Dropdown Rappel ── */}
-      <Modal visible={showReminderDropdown} animationType="fade" transparent>
-        <TouchableOpacity style={styles.dropdownOverlay} activeOpacity={1} onPress={() => setShowReminderDropdown(false)}>
-          <View style={[styles.dropdownContent, { paddingVertical: 8 }]} onStartShouldSetResponder={() => true}>
-            <Text style={styles.dropdownTitle}>{t('calendar.reminder') || 'Rappel'}</Text>
-            {REMINDER_OPTIONS.map(option => (
-              <TouchableOpacity
-                key={option.value}
-                style={[styles.pickerOption, formData.reminder === option.value && { backgroundColor: isDark ? '#374151' : '#ede9fe' }]}
-                onPress={() => { setFormData(p => ({ ...p, reminder: option.value })); setShowReminderDropdown(false); }}
-              >
-                <Text style={styles.pickerOptionText}>🔔 {option.label}</Text>
-                {formData.reminder === option.value && <Text style={{ color: '#7c3aed', fontSize: 18 }}>✓</Text>}
               </TouchableOpacity>
             ))}
           </View>

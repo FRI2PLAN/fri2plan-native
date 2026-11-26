@@ -1534,5 +1534,20 @@
     "selectAll": "Seleziona tutto",
     "deselectAll": "Deseleziona tutto",
     "ignore": "Ignora"
+  },
+  "eventParticipants": {
+    "title": "Partecipanti",
+    "defaultHelp": "Sei preselezionato all’apertura. Puoi deselezionarti.",
+    "privateHelp": "Privato: solo il creatore può partecipare.",
+    "required": "Seleziona almeno un membro attivo autorizzato prima di salvare.",
+    "unavailable": "Membri non disponibili. Riprova dopo il caricamento.",
+    "unknown": "I partecipanti non sono ancora disponibili.",
+    "none": "Nessun partecipante",
+    "createdBy": "Creato da {{name}}",
+    "readOnly": "Selezione automatica, in sola lettura.",
+    "selectMember": "Seleziona {{name}}",
+    "people": "Partecipanti: {{names}}",
+    "requestOrigin": "Richiesta di {{name}}",
+    "requestApproved": "Richiesta approvata di {{name}}"
   }
 }

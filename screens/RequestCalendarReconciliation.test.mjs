@@ -4,6 +4,7 @@ import ts from 'typescript';
 import { format } from 'date-fns';
 import { MutationCache, QueryClient } from '@tanstack/react-query';
 import * as reconciliation from '../lib/requestCalendarReconciliation.js';
+import * as participants from '../lib/eventParticipants.js';
 
 // Exécution des expressions, handlers, callbacks et cleanups TSX réels.
 // QueryClient réel, en mémoire, sans queryFn : structural sharing et révisions réels.
@@ -117,7 +118,8 @@ function calendarHarness() {
   const eventOpening = { current: { origin: scopeToken, opening: 1, eventId: EID } }, eventOpeningSequence = { current: 1 }, editCleanupTimer = { current: null };
   const mutation = kind => ({ isPending: false, mutate: vi.fn((input, options) => mutations.push({ kind, input, options })) });
   const bindings = {
-    ...reconciliation, scopeGuard, scopeToken, eventOpening, eventOpeningSequence, editCleanupTimer,
+    ...reconciliation, ...participants, scopeGuard, scopeToken, eventOpening, eventOpeningSequence, editCleanupTimer,
+    participantDraft: { current: { opening: eventOpening.current, ids: null, dirty: false } }, setParticipantIds: vi.fn(), eventActionOrigins: new WeakMap(), participantMembersReady: true, editParticipantMembers: [], memberById: new Map(),
     calendarUtils: h.utils, eventQueryClient: h.queryClient, isRestoring: false,
     setEditModalOpen: vi.fn(value => { ui.edit = value; }), setSelectedEvent: vi.fn(value => { ui.selected = value; }), resetForm: vi.fn(),
     setTimeout: vi.fn((callback, delay) => { const timer = { callback, delay }; timers.push(timer); return timer; }), clearTimeout: vi.fn(), requestAnimationFrame: vi.fn(callback => { frames.push(callback); }),

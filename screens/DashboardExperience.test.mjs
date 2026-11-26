@@ -60,7 +60,7 @@ describe('Accueil — expérience familiale et chargement progressif', () => {
     expect(memberSummaryModal).toContain('getMemberTaskSummary');
     expect(memberSummaryModal).toContain('summary.overdueTasks');
     expect(memberSummaryModal).toContain('task.memberStatus');
-    expect(memberSummaryModal).toContain('event.userId');
+    expect(memberSummaryModal).toContain('isEventParticipant(event, memberId)');
     expect(memberSummaryModal).toContain("{currentMember.name || ''}");
     expect(memberSummaryModal).toContain("t('dashboard.today')");
     expect(memberSummaryModal).toContain('onTouchStart={handleSwipeStart}');
