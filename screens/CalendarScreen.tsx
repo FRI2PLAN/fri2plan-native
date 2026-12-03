@@ -700,9 +700,13 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
   // ─── Sync automatique Apple Calendar au focus (si calendrier connecté) ────────
   useFocusEffect(
     useCallback(() => {
+      const origin = scopeToken;
+      let focused = true;
+      const isCurrent = () => focused && scopeGuard.isCurrent(origin);
       const autoSync = async () => {
+        if (!isCurrent()) return;
         const connected = await getConnectedCalendar();
-        if (!connected) return;
+        if (!connected || !isCurrent()) return;
         // Vérifier si la dernière sync date de plus de 30 minutes
         const lastSync = connected.lastSync ? new Date(connected.lastSync).getTime() : 0;
         const thirtyMinAgo = Date.now() - 30 * 60 * 1000;
@@ -710,14 +714,17 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
         // Lancer une sync silencieuse
         try {
           const granted = await requestCalendarPermissions();
-          if (!granted) return;
+          if (!granted || !isCurrent()) return;
           const startDate = new Date();
           startDate.setMonth(startDate.getMonth() - 1);
           const endDate = new Date();
           endDate.setMonth(endDate.getMonth() + 3);
           const nativeEvents = await importEventsFromNative(connected.calendarId, startDate, endDate);
+          let failedCount = 0;
           for (const ev of nativeEvents) {
+            if (!isCurrent()) return;
             const existingId = await getNativeEventId(ev.id || '');
+            if (!isCurrent()) return;
             if (existingId) continue; // Déjà importé
             try {
               const durationMinutes = Math.round((ev.endDate.getTime() - ev.startDate.getTime()) / (1000 * 60));
@@ -730,16 +737,25 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
                 category: 'other',
                 reminderMinutes: 15,
                 isPrivate: 0,
+                participantUserIds: [origin!.userId],
+                familyId: origin!.familyId,
+                expectedUserId: origin!.userId,
               });
-            } catch {}
+            } catch { failedCount++; }
           }
-          await updateLastSync(connected.calendarId);
-          setConnectedNativeCalendar(await getConnectedCalendar());
+          if (!isCurrent()) return;
+          // Une tentative partielle ne remplace pas le dernier succès : retenter au focus.
+          if (failedCount === 0) await updateLastSync(connected.calendarId);
+          if (!isCurrent()) return;
+          const refreshed = await getConnectedCalendar();
+          if (!isCurrent()) return;
+          setConnectedNativeCalendar(refreshed);
           refetch();
         } catch {}
       };
       autoSync();
-    }, []) // eslint-disable-line react-hooks/exhaustive-deps
+      return () => { focused = false; };
+    }, [scopeToken, scopeGuard, createEvent.mutateAsync, refetch])
   );
 
   const openNativeCalendarPicker = async () => {
@@ -769,6 +785,8 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
   };
 
   const handleImportNativeCalendar = async (calendarId: string) => {
+    const origin = scopeToken;
+    if (!scopeGuard.isCurrent(origin)) return;
     setNativeCalendarImporting(true);
     try {
       const startDate = new Date();
@@ -777,9 +795,12 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
       endDate.setMonth(endDate.getMonth() + 3);
       const nativeEvents = await importEventsFromNative(calendarId, startDate, endDate);
       let successCount = 0;
+      let failedCount = 0;
       for (const ev of nativeEvents) {
+        if (!scopeGuard.isCurrent(origin)) return;
         // Vérifier si cet événement a déjà été importé (mapping IDs)
         const existingFri2planId = await getNativeEventId(ev.id || '');
+        if (!scopeGuard.isCurrent(origin)) return;
         if (existingFri2planId) continue; // Déjà importé, on saute
         try {
           const durationMinutes = Math.round((ev.endDate.getTime() - ev.startDate.getTime()) / (1000 * 60));
@@ -792,15 +813,28 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
             category: 'other',
             reminderMinutes: 15,
             isPrivate: 0,
+            participantUserIds: [origin!.userId],
+            familyId: origin!.familyId,
+            expectedUserId: origin!.userId,
           });
           successCount++;
-        } catch {}
+        } catch { failedCount++; }
+      }
+      if (!scopeGuard.isCurrent(origin)) return;
+      if (failedCount > 0) {
+        if (successCount > 0) refetch();
+        Alert.alert(t('common.error'), t(successCount > 0 ? 'calendar.importPartialMessage' : 'calendar.importFailedMessage', { count: successCount, failedCount }));
+        return;
       }
       // Sauvegarder le calendrier comme "connecté" avec le nom
       const calInfo = nativeCalendars.find(c => c.id === calendarId);
       await saveConnectedCalendar(calendarId, calInfo?.title || 'Calendrier natif');
+      if (!scopeGuard.isCurrent(origin)) return;
       await updateLastSync(calendarId);
-      setConnectedNativeCalendar(await getConnectedCalendar());
+      if (!scopeGuard.isCurrent(origin)) return;
+      const refreshed = await getConnectedCalendar();
+      if (!scopeGuard.isCurrent(origin)) return;
+      setConnectedNativeCalendar(refreshed);
       setNativeCalendarModal(false);
       refetch();
       Alert.alert(
@@ -808,7 +842,7 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
         (t('calendar.nativeCalendarImportSuccess') || '{{count}} événement(s) importé(s) depuis le calendrier natif.').replace('{{count}}', String(successCount))
       );
     } catch (err) {
-      Alert.alert('Erreur', 'Impossible d\'importer les événements.');
+      if (scopeGuard.isCurrent(origin)) Alert.alert('Erreur', 'Impossible d\'importer les événements.');
     } finally {
       setNativeCalendarImporting(false);
     }
@@ -816,10 +850,12 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
 
   // Sync manuelle du calendrier natif connecté
   const handleSyncNativeCalendar = async () => {
-    if (!connectedNativeCalendar) return;
+    const origin = scopeToken;
+    if (!connectedNativeCalendar || !scopeGuard.isCurrent(origin)) return;
     setNativeSyncing(true);
     try {
       const granted = await requestCalendarPermissions();
+      if (!scopeGuard.isCurrent(origin)) return;
       if (!granted) { Alert.alert('Erreur', 'Permission calendrier refusée.'); return; }
       const startDate = new Date();
       startDate.setMonth(startDate.getMonth() - 1);
@@ -827,8 +863,11 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
       endDate.setMonth(endDate.getMonth() + 3);
       const nativeEvents = await importEventsFromNative(connectedNativeCalendar.calendarId, startDate, endDate);
       let newCount = 0;
+      let failedCount = 0;
       for (const ev of nativeEvents) {
+        if (!scopeGuard.isCurrent(origin)) return;
         const existingId = await getNativeEventId(ev.id || '');
+        if (!scopeGuard.isCurrent(origin)) return;
         if (existingId) continue;
         try {
           const durationMinutes = Math.round((ev.endDate.getTime() - ev.startDate.getTime()) / (1000 * 60));
@@ -841,16 +880,28 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
             category: 'other',
             reminderMinutes: 15,
             isPrivate: 0,
+            participantUserIds: [origin!.userId],
+            familyId: origin!.familyId,
+            expectedUserId: origin!.userId,
           });
           newCount++;
-        } catch {}
+        } catch { failedCount++; }
+      }
+      if (!scopeGuard.isCurrent(origin)) return;
+      if (failedCount > 0) {
+        if (newCount > 0) refetch();
+        Alert.alert(t('common.error'), t(newCount > 0 ? 'calendar.importPartialMessage' : 'calendar.importFailedMessage', { count: newCount, failedCount }));
+        return;
       }
       await updateLastSync(connectedNativeCalendar.calendarId);
-      setConnectedNativeCalendar(await getConnectedCalendar());
+      if (!scopeGuard.isCurrent(origin)) return;
+      const refreshed = await getConnectedCalendar();
+      if (!scopeGuard.isCurrent(origin)) return;
+      setConnectedNativeCalendar(refreshed);
       refetch();
       Alert.alert('✓', newCount > 0 ? `${newCount} nouvel(s) événement(s) importé(s).` : 'Calendrier à jour.');
     } catch (err) {
-      Alert.alert('Erreur', 'Impossible de synchroniser le calendrier.');
+      if (scopeGuard.isCurrent(origin)) Alert.alert('Erreur', 'Impossible de synchroniser le calendrier.');
     } finally {
       setNativeSyncing(false);
     }
