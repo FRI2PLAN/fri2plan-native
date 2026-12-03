@@ -20,6 +20,7 @@ import MemberAvatar from '../components/MemberAvatar';
 import MemberSummaryModal from '../components/MemberSummaryModal';
 import { getMemberTaskSummary } from '../lib/dashboardTaskSummary.js';
 import { familyListState, isAuthError } from '../lib/sessionAuth';
+import { isEventParticipant } from '../lib/eventParticipants.js';
 
 /** Parser une date locale (heure Europe/Zurich) sans ambigüité sur Android/Hermes */
 function parseLocalDate(dateStr: string | undefined | null, isUtc?: boolean): Date {
@@ -204,9 +205,9 @@ export default function DashboardScreen({ onLogout, onPrevious, onNext, onNaviga
   const nextUpcomingEvent = useMemo(() => {
     const now = new Date();
     return events
-      .filter((event) => parseLocalDate(event.startDate, !!event.isUtc) >= now)
+      .filter((event) => isEventParticipant(event, user?.id) && parseLocalDate(event.startDate, !!event.isUtc) >= now)
       .sort((first, second) => parseLocalDate(first.startDate, !!first.isUtc).getTime() - parseLocalDate(second.startDate, !!second.isUtc).getTime())[0];
-  }, [events]);
+  }, [events, user?.id]);
 
   const nextUpcomingEventTime = useMemo(() => {
     if (!nextUpcomingEvent) return '';
@@ -230,11 +231,11 @@ export default function DashboardScreen({ onLogout, onPrevious, onNext, onNaviga
     return events
       .filter((event) => {
         const eventDate = parseLocalDate(event.startDate, !!event.isUtc);
-        return eventDate >= now && eventDate <= rangeEnd && event.id !== nextUpcomingEvent?.id;
+        return isEventParticipant(event, user?.id) && eventDate >= now && eventDate <= rangeEnd && event.id !== nextUpcomingEvent?.id;
       })
       .sort((first, second) => parseLocalDate(first.startDate, !!first.isUtc).getTime() - parseLocalDate(second.startDate, !!second.isUtc).getTime())
       .slice(0, 3);
-  }, [events, nextUpcomingEvent?.id, viewMode]);
+  }, [events, nextUpcomingEvent?.id, viewMode, user?.id]);
 
   const unreadMessages = useMemo(() => {
     return messages.filter(m => 'isRead' in m && m.isRead === 0).length;

@@ -3,7 +3,7 @@
  * Ouvre un formulaire léger par-dessus la page courante, sans navigation.
  * Types supportés : event | task | note | expense | request
  */
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   View, Text, TextInput, TouchableOpacity, Modal, ScrollView,
   StyleSheet, ActivityIndicator, Switch, Alert, Platform, KeyboardAvoidingView,
@@ -15,6 +15,14 @@ import { trpc } from '../lib/trpc';
 import { useTheme } from '../contexts/ThemeContext';
 import { useFamily } from '../contexts/FamilyContext';
 import { useAuth } from '../contexts/AuthContext';
+import { useOffline } from '../contexts/OfflineContext';
+import { useQueryClient } from '@tanstack/react-query';
+import { createNoteScopeGuard, noteScope, noteListKey } from '../lib/noteScope';
+import type { NoteScopeToken } from '../lib/noteScope';
+import { createRequestCalendarScopeGuard, requestCalendarScope, requestCalendarMutationContext, reconcileRequestCalendar } from '../lib/requestCalendarReconciliation.js';
+import { formatRequestDate } from '../lib/requestDate.js';
+import { EventParticipantPicker } from './EventParticipants';
+import { activeParticipantMembers, normalizeParticipantUserIds, validateParticipantSelection } from '../lib/eventParticipants.js';
 
 export type QuickCreateType = 'event' | 'task' | 'note' | 'expense' | 'request';
 
@@ -124,14 +132,53 @@ function Dropdown({ label, value, options, onChange, isDark, styles }: DropdownP
   );
 }
 
+// Identical reminder presentation/options for creation and editing.
+export function EventReminderField({ value, onChange, isDark }: { value: string; onChange: (value: string) => void; isDark: boolean }) {
+  const { t } = useTranslation();
+  const reminderOptions = useMemo(() => getReminderOptions(t), [t]);
+  return <Dropdown label={`🔔 ${t('calendar.reminder')}`} value={value} options={reminderOptions}
+    onChange={onChange} isDark={isDark} styles={getStyles(isDark)} />;
+}
+
 // ── Composant principal ───────────────────────────────────────────────────────
 export default function QuickCreateModal({ visible, type, onClose, initialDate }: QuickCreateModalProps) {
   const { t } = useTranslation();
   const { isDark } = useTheme();
   const { user } = useAuth();
-  const { activeFamilyId: ctxFamilyId } = useFamily();
+  const { activeFamilyId: ctxFamilyId, isReady, isCircleTransitioning } = useFamily();
+  const { isConnected } = useOffline();
+  const queryClient = useQueryClient();
+  // Notes alone use the context ID: never the family-list visual fallback.
+  const noteGuard = useRef(createNoteScopeGuard()).current;
+  const noteOrigin = noteGuard.update(visible && type === 'note'
+    ? noteScope(user?.id, ctxFamilyId, isReady, isCircleTransitioning) : null);
+  const noteOpeningScope = useRef<NoteScopeToken | null>(null);
+  const [noteFormOrigin, setNoteFormOrigin] = useState<NoteScopeToken | null>(null);
+  const noteWasOpen = useRef(false);
+  const requestGuard = useRef(createRequestCalendarScopeGuard()).current;
+  const requestScopeToken = requestGuard.update(requestCalendarScope(user?.id, ctxFamilyId, isReady, isCircleTransitioning));
+  const requestOpening = useRef<any>(null);
+  const requestWasOpen = useRef(false);
+  const requestOpeningSequence = useRef(0);
+  const requestActionOrigins = useRef(new WeakMap<object, any>()).current;
+  const eventOpening = useRef<any>(null);
+  const eventWasOpen = useRef(false);
+  const eventOpeningSequence = useRef(0);
+  const eventActionOrigins = useRef(new WeakMap<object, any>()).current;
+  useEffect(() => {
+    const open = visible && type === 'request';
+    if (open && !requestWasOpen.current && requestScopeToken) {
+      requestOpening.current = { origin: requestScopeToken, opening: ++requestOpeningSequence.current };
+    } else if (open && requestOpening.current && !requestGuard.isCurrent(requestOpening.current.origin)) {
+      requestOpening.current = null;
+      setTitle(''); setDescription(''); setRequestDate(undefined);
+      onClose();
+    }
+    if (!open) requestOpening.current = null;
+    requestWasOpen.current = open && !!requestOpening.current;
+  }, [visible, type, requestScopeToken]);
+  useEffect(() => () => { requestGuard.update(null); }, [requestGuard]);
   const styles = getStyles(isDark);
-  const reminderOptions = useMemo(() => getReminderOptions(t), [t]);
 
   // ── Settings utilisateur (rappel par défaut) ──
   const { data: userSettings } = (trpc.settings as any).get?.useQuery?.(undefined, { enabled: visible }) || { data: null };
@@ -149,10 +196,11 @@ export default function QuickCreateModal({ visible, type, onClose, initialDate }
   }, [families, ctxFamilyId]);
   const activeFamilyId = activeFamily?.id ?? 0;
 
-  const { data: members = [] } = trpc.family.members.useQuery(
-    { familyId: activeFamilyId },
-    { enabled: visible && !!activeFamilyId && (type === 'task' || type === 'expense' || type === 'event') }
+  const membersQuery = trpc.family.members.useQuery(
+    { familyId: type === 'event' ? ctxFamilyId || 0 : activeFamilyId },
+    { enabled: visible && (type === 'event' ? !!requestScopeToken : !!activeFamilyId) && (type === 'task' || type === 'expense' || type === 'event') }
   );
+  const members = membersQuery.data || [];
 
   // ── Budget catégories custom ──
   const { data: customCats = [] } = trpc.budget.listCategories.useQuery(
@@ -180,6 +228,28 @@ export default function QuickCreateModal({ visible, type, onClose, initialDate }
   const [eventReminder, setEventReminder] = useState('15');
   const [eventRecurrence, setEventRecurrence] = useState<'none' | 'daily' | 'weekly' | 'monthly' | 'yearly'>('none');
   const [eventRecurrenceEndDate, setEventRecurrenceEndDate] = useState<Date | null>(null);
+  const [eventParticipantIds, setEventParticipantIds] = useState<number[]>([]);
+  useEffect(() => {
+    const open = visible && type === 'event';
+    if (open && !eventWasOpen.current && requestScopeToken) {
+      eventOpening.current = { origin: requestScopeToken, opening: ++eventOpeningSequence.current };
+      setEventParticipantIds([requestScopeToken.userId]);
+      setEventPrivate(false);
+    } else if (open && eventOpening.current && !requestGuard.isCurrent(eventOpening.current.origin)) {
+      eventOpening.current = null;
+      setEventParticipantIds([]); setTitle(''); setDescription('');
+      onClose();
+    }
+    if (!open) { eventOpening.current = null; setEventParticipantIds([]); }
+    eventWasOpen.current = open && !!eventOpening.current;
+  }, [visible, type, requestScopeToken]);
+  const eventMembers = requestGuard.isCurrent(eventOpening.current?.origin) && requestScopeToken?.familyId === ctxFamilyId
+    && membersQuery.isSuccess && !membersQuery.isPlaceholderData ? activeParticipantMembers(members) : [];
+  const eventMembersReady = membersQuery.isSuccess && !membersQuery.isFetching && !membersQuery.isPlaceholderData;
+  const handleEventPrivateChange = (value: boolean) => {
+    setEventPrivate(value);
+    if (value && requestGuard.isCurrent(eventOpening.current?.origin)) setEventParticipantIds([eventOpening.current.origin.userId]);
+  };
   // ── Time picker modal iOS robuste ──
   const [showTimePickerModal, setShowTimePickerModal] = useState(false);
   const [timePickerTarget, setTimePickerTarget] = useState<'start' | 'end'>('start');
@@ -199,6 +269,22 @@ export default function QuickCreateModal({ visible, type, onClose, initialDate }
 
   // ── Note ──
   const [notePrivate, setNotePrivate] = useState(false);
+  useEffect(() => {
+    const open = visible && type === 'note';
+    if (open && !noteWasOpen.current) {
+      noteOpeningScope.current = noteOrigin;
+      setNoteFormOrigin(noteOrigin);
+    } else if (open && !noteGuard.isCurrent(noteOpeningScope.current)) {
+      noteOpeningScope.current = null;
+      setNoteFormOrigin(null);
+      setTitle(''); setDescription(''); setNotePrivate(false);
+      Alert.alert(t('common.error'), t('notes.scopeChanged'));
+      onClose();
+    }
+    if (!open) { noteOpeningScope.current = null; setNoteFormOrigin(null); }
+    noteWasOpen.current = open;
+  }, [visible, type, noteOrigin]);
+  useEffect(() => () => { noteGuard.update(null); }, [noteGuard]);
 
   // ── Dépense ──
   const [expenseType, setExpenseType] = useState<'expense' | 'income'>('expense');
@@ -217,8 +303,17 @@ export default function QuickCreateModal({ visible, type, onClose, initialDate }
   const utils = trpc.useUtils();
 
   const createEvent = trpc.events.create.useMutation({
-    onSuccess: () => { utils.events.list.invalidate(); handleClose(); },
-    onError: (e) => Alert.alert('Erreur', e.message),
+    onMutate: (variables: any) => requestCalendarMutationContext(eventActionOrigins, variables, requestGuard),
+    onSuccess: async (_data: any, _variables: any, context: any) => {
+      if (!requestGuard.isCurrent(context?.origin)) return;
+      if (eventOpening.current === context) handleClose();
+      await reconcileRequestCalendar(utils, context.origin, (origin: any) => requestGuard.isCurrent(origin), { eventsOnly: true });
+    },
+    onError: async (e: any, _variables: any, context: any) => {
+      if (!requestGuard.isCurrent(context?.origin)) return;
+      if (eventOpening.current === context) Alert.alert(t('common.error'), e.message || t('calendar.saveError'));
+      await reconcileRequestCalendar(utils, context.origin, (origin: any) => requestGuard.isCurrent(origin), { eventsOnly: true });
+    },
   });
 
   const createTask = trpc.tasks.create.useMutation({
@@ -226,10 +321,7 @@ export default function QuickCreateModal({ visible, type, onClose, initialDate }
     onError: (e) => Alert.alert('Erreur', e.message),
   });
 
-  const createNote = trpc.notes.create.useMutation({
-    onSuccess: () => { utils.notes.list.invalidate(); handleClose(); },
-    onError: (e) => Alert.alert('Erreur', e.message),
-  });
+  const createNote = trpc.notes.create.useMutation({ networkMode: 'always', retry: false });
 
   const createTx = trpc.budget.createTransaction.useMutation({
     onSuccess: () => { utils.budget.invalidate(); handleClose(); },
@@ -237,8 +329,17 @@ export default function QuickCreateModal({ visible, type, onClose, initialDate }
   });
 
   const createRequest = trpc.requests.create.useMutation({
-    onSuccess: () => { utils.requests.list.invalidate(); handleClose(); },
-    onError: (e) => Alert.alert('Erreur', e.message),
+    onMutate: (variables: any) => requestCalendarMutationContext(requestActionOrigins, variables, requestGuard),
+    onSuccess: async (_data: any, _variables: any, context: any) => {
+      if (!requestGuard.isCurrent(context?.origin)) return;
+      if (requestOpening.current === context) handleClose();
+      await reconcileRequestCalendar(utils, context.origin, (origin: any) => requestGuard.isCurrent(origin));
+    },
+    onError: async (e: any, _variables: any, context: any) => {
+      if (!requestGuard.isCurrent(context?.origin)) return;
+      if (requestOpening.current === context) Alert.alert(t('common.error'), e.message || t('requests.createError'));
+      await reconcileRequestCalendar(utils, context.origin, (origin: any) => requestGuard.isCurrent(origin));
+    },
   });
 
   const isPending = createEvent.isPending || createTask.isPending || createNote.isPending || createTx.isPending || createRequest.isPending;
@@ -258,6 +359,15 @@ export default function QuickCreateModal({ visible, type, onClose, initialDate }
 
   // ── Reset & fermeture ──
   const handleClose = () => {
+    if (type === 'event') { eventOpening.current = null; setEventParticipantIds([]); }
+    if (type === 'request') requestOpening.current = null;
+    if (type === 'note') {
+      noteOpeningScope.current = null;
+      noteGuard.update(null);
+      setTitle(''); setDescription(''); setNotePrivate(false);
+      onClose();
+      return;
+    }
     setTitle(''); setDescription('');
     setEventCategory('other'); setEventDate(initialDate ?? new Date()); setEventEndDate(initialDate ?? new Date());
     setIsAllDay(false); setIsMultiDay(false);
@@ -282,6 +392,11 @@ export default function QuickCreateModal({ visible, type, onClose, initialDate }
 
     switch (type) {
       case 'event': {
+        const opening = eventOpening.current;
+        if (!requestGuard.isCurrent(opening?.origin) || createEvent.isPending) return;
+        if (!eventMembersReady || !validateParticipantSelection(eventParticipantIds, eventMembers, opening.origin.userId, eventPrivate)) {
+          Alert.alert(t('common.error'), t(eventMembersReady ? 'eventParticipants.required' : 'eventParticipants.unavailable')); return;
+        }
         const startDateStr = format(eventDate, 'yyyy-MM-dd');
         let startDateTime: Date;
         let endDateTime: Date;
@@ -298,7 +413,7 @@ export default function QuickCreateModal({ visible, type, onClose, initialDate }
         }
 
         const durationMinutes = Math.max(1, Math.round((endDateTime.getTime() - startDateTime.getTime()) / 60000));
-        createEvent.mutate({
+        const payload = {
           title: title.trim(),
           description: description.trim() || undefined,
           startDate: format(startDateTime, 'yyyy-MM-dd HH:mm:ss'),
@@ -311,7 +426,12 @@ export default function QuickCreateModal({ visible, type, onClose, initialDate }
             : undefined,
           reminderMinutes: parseInt(eventReminder),
           isPrivate: eventPrivate ? 1 : 0,
-        });
+          participantUserIds: normalizeParticipantUserIds(eventParticipantIds),
+          familyId: opening.origin.familyId,
+          expectedUserId: opening.origin.userId,
+        };
+        eventActionOrigins.set(payload, opening);
+        createEvent.mutate(payload);
         break;
       }
       case 'task': {
@@ -328,10 +448,26 @@ export default function QuickCreateModal({ visible, type, onClose, initialDate }
         break;
       }
       case 'note': {
-        createNote.mutate({
+        const origin = noteOpeningScope.current;
+        if (!noteGuard.isCurrent(origin)) {
+          Alert.alert(t('common.error'), t('notes.scopeChanged')); return;
+        }
+        // Quick-create Notes has no quota listing: online only, no paused mutation.
+        if (!isConnected) {
+          Alert.alert(t('common.error'), t('notes.offlineQuickCreateUnavailable')); return;
+        }
+        createNote.mutateAsync({
+          familyId: origin.familyId,
           title: title.trim(),
           content: description.trim() || undefined,
           isPrivate: notePrivate,
+        }).then(() => {
+          void queryClient.invalidateQueries({ queryKey: noteListKey(origin), exact: true });
+          if (!noteGuard.isCurrent(origin) || noteOpeningScope.current !== origin) return;
+          handleClose();
+        }).catch((e: any) => {
+          if (noteGuard.isCurrent(origin) && noteOpeningScope.current === origin)
+            Alert.alert(t('common.error'), e.message || t('notes.createError'));
         });
         break;
       }
@@ -351,16 +487,15 @@ export default function QuickCreateModal({ visible, type, onClose, initialDate }
         break;
       }
       case 'request': {
+        if (!requestGuard.isCurrent(requestOpening.current?.origin) || createRequest.isPending) return;
         if ((requestType === 'outing' || requestType === 'permission') && !requestDate) {
           Alert.alert('Erreur', 'Date requise pour ce type de requête');
           return;
         }
-        createRequest.mutate({
-          type: requestType,
-          title: title.trim(),
-          description: description.trim() || undefined,
-          requestedDate: requestDate,
-        });
+        const opening = requestOpening.current;
+        const payload = { type: requestType, title: title.trim(), description: description.trim() || undefined, requestedDate: requestDate, familyId: opening.origin.familyId, expectedUserId: opening.origin.userId };
+        requestActionOrigins.set(payload, opening);
+        createRequest.mutate(payload);
         break;
       }
     }
@@ -586,21 +721,19 @@ export default function QuickCreateModal({ visible, type, onClose, initialDate }
               </View>
             )}
 
+            <EventParticipantPicker members={eventMembers} selectedIds={requestGuard.isCurrent(eventOpening.current?.origin) ? eventParticipantIds : []} onChange={setEventParticipantIds}
+              authorId={eventOpening.current?.origin.userId} isPrivate={eventPrivate} isDark={isDark}
+              disabled={!requestGuard.isCurrent(eventOpening.current?.origin) || isPending}
+              loading={membersQuery.isLoading || membersQuery.isFetching} unavailable={!eventMembersReady} />
+
             {/* Rappel */}
-            <Dropdown
-              label={`🔔 ${t('calendar.reminder')}`}
-              value={eventReminder}
-              options={reminderOptions}
-              onChange={setEventReminder}
-              isDark={isDark}
-              styles={styles}
-            />
+            <EventReminderField value={eventReminder} onChange={setEventReminder} isDark={isDark} />
 
             <View style={styles.switchRow}>
               <Text style={styles.label}>🔒 {t('common.private')}</Text>
               <Switch
                 value={eventPrivate}
-                onValueChange={setEventPrivate}
+                onValueChange={handleEventPrivateChange}
                 trackColor={{ false: '#d1d5db', true: '#7c3aed' }}
                 thumbColor={eventPrivate ? '#fff' : '#f3f4f6'}
               />
@@ -718,6 +851,7 @@ export default function QuickCreateModal({ visible, type, onClose, initialDate }
                 thumbColor={notePrivate ? '#fff' : '#f3f4f6'}
               />
             </View>
+            <Text style={styles.label}>{t(notePrivate ? 'notes.privateHint' : 'notes.publicHint')}</Text>
           </>
         );
 
@@ -830,7 +964,7 @@ export default function QuickCreateModal({ visible, type, onClose, initialDate }
                   if (Platform.OS === 'ios') { setDatePickerTarget('request'); setTempDateValue(requestDate || new Date()); setShowDatePickerModal(true); }
                   else setShowRequestDatePicker(true);
                 }}>
-                  <Text style={styles.dateBtnText}>📅 {requestDate ? format(requestDate, 'dd/MM/yyyy') : t('requests.selectDate')}</Text>
+                  <Text style={styles.dateBtnText}>📅 {formatRequestDate(requestDate) || t('requests.selectDate')}</Text>
                 </TouchableOpacity>
                 {Platform.OS === 'android' && showRequestDatePicker && (
                   <DateTimePicker
@@ -848,7 +982,7 @@ export default function QuickCreateModal({ visible, type, onClose, initialDate }
   };
 
   return (
-    <Modal visible={visible} transparent animationType="slide" onRequestClose={handleClose}>
+    <Modal visible={visible && (type !== 'note' || (!!noteOrigin && noteFormOrigin === noteOrigin))} transparent animationType="slide" onRequestClose={handleClose}>
       <KeyboardAvoidingView
         behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
         style={styles.overlay}

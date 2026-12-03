@@ -10,74 +10,22 @@ import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useFocusEffect } from '@react-navigation/native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useTranslation } from 'react-i18next';
-import { format, startOfMonth, endOfMonth, eachDayOfInterval, isSameDay, isSameMonth, isToday, addMonths, subMonths, addDays, subDays, startOfDay, endOfDay, startOfWeek, endOfWeek, addWeeks, subWeeks, isSameHour, isWithinInterval } from 'date-fns';
+import { format, startOfMonth, endOfMonth, eachDayOfInterval, isSameDay, isSameMonth, addMonths, subMonths, addDays, subDays, startOfWeek, endOfWeek, addWeeks, subWeeks } from 'date-fns';
 import { fr, de, enUS, es, it } from 'date-fns/locale';
 import { trpc } from '../lib/trpc';
+import { useIsRestoring, useQueryClient } from '@tanstack/react-query';
+import { createRequestCalendarScopeGuard, requestCalendarScope, requestCalendarMutationContext, resolveScopedSelection, isEventNotFound, rollbackEventUpdate, rollbackEventDelete, reconcileRequestCalendar } from '../lib/requestCalendarReconciliation.js';
 import { useAuth } from '../contexts/AuthContext';
 import { useFamily } from '../contexts/FamilyContext';
 import { useSubscription } from '../contexts/SubscriptionContext';
-import QuickCreateModal from '../components/QuickCreateModal';
+import QuickCreateModal, { EventReminderField } from '../components/QuickCreateModal';
 import MemberAvatar from '../components/MemberAvatar';
-import { getNextRecurringEventDate, hasNativeRecurrence, isRecurringEventOnDay } from '../lib/eventRecurrence.js';
+import { hasNativeRecurrence } from '../lib/eventRecurrence.js';
+import { parseCalendarLocalDate as parseLocalDate, prepareCalendarEvents, buildCalendarDayIndex, buildCalendarAgenda, getCalendarDayKey } from '../lib/calendarViewModel.js';
+import { EventParticipantPicker, EventParticipantRow, EventRequestOrigin } from '../components/EventParticipants';
+import { activeParticipantMembers, getEventParticipantIds, normalizeParticipantUserIds, validateParticipantSelection, eventParticipantsReadOnly, participantSelectionProjection } from '../lib/eventParticipants.js';
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 const GOOGLE_OAUTH_PENDING_SESSION_KEY = 'googleOAuthPendingSessionId';
-
-/**
- * Parser une date stockée en base en objet Date JS.
- *
- * @param dateStr  - La string de date (format MySQL DATETIME)
- * @param isUtc    - true si la date est en UTC (import iCal), false si heure locale (création manuelle)
- *
- * Deux cas :
- *  - isUtc = false (défaut) : heure locale (création manuelle '2026-05-04 17:00:00')
- *    → on parse les composants manuellement pour forcer l'heure locale de l'appareil.
- *  - isUtc = true : UTC (import iCal '2026-05-04 15:00:00' qui représente 17:00 à Zurich)
- *    → on ajoute le Z et new Date() convertit automatiquement en heure locale de l'appareil.
- *
- * Cette approche fonctionne quel que soit le fuseau horaire de l'utilisateur.
- */
-/**
- * Retourne true si un événement doit apparaître sur le jour `day`.
- * Gère les événements multi-jours : un événement Budapest du 15 au 17
- * doit apparaître sur les jours 15, 16 et 17.
- */
-function isEventOnDay(event: any, day: Date): boolean {
-  const start = parseLocalDate(event.startTime, !!event.isUtc);
-  if (hasNativeRecurrence(event)) {
-    const recurrenceEndDate = event.recurrenceEndDate
-      ? parseLocalDate(event.recurrenceEndDate, !!event.isUtc)
-      : null;
-    return isRecurringEventOnDay(start, event.recurrence, day, recurrenceEndDate);
-  }
-  if (!event.endTime) return isSameDay(start, day);
-  const end = parseLocalDate(event.endTime, !!event.isUtc);
-  // Si start === end (ou end < 1 jour après start) : événement normal
-  if (isSameDay(start, end)) return isSameDay(start, day);
-  // Événement multi-jours : le jour doit être entre start et end (inclus)
-  const dayStart = startOfDay(day);
-  const dayEnd = endOfDay(day);
-  const eventStart = startOfDay(start);
-  const eventEnd = startOfDay(end);
-  return dayStart >= eventStart && dayStart <= eventEnd;
-}
-
-function parseLocalDate(dateStr: string | undefined | null, isUtc?: boolean): Date {
-  if (!dateStr) return new Date();
-  // Normaliser : remplacer espace par T si nécessaire
-  const s = dateStr.includes('T') ? dateStr : dateStr.replace(' ', 'T');
-  // Si isUtc=true, la date est en UTC : ajouter Z pour que new Date() convertisse en heure locale
-  if (isUtc) {
-    const utcStr = s.endsWith('Z') ? s : s + 'Z';
-    return new Date(utcStr);
-  }
-  // Sinon, c'est une heure locale (création manuelle) :
-  // on parse les composants manuellement pour éviter l'interprétation UTC
-  // par Android/Hermes qui traite les strings ISO sans Z comme UTC.
-  const [datePart, timePart = '00:00:00'] = s.split('T');
-  const [year, month, day] = datePart.split('-').map(Number);
-  const [hours, minutes, seconds = 0] = timePart.replace('Z', '').split(':').map(Number);
-  return new Date(year, month - 1, day, hours, minutes, seconds);
-}
 
 const EVENT_CATEGORIES = [
   { value: 'meal', label: 'Repas', labelEn: 'Meal', labelDe: 'Mahlzeit', icon: '🍽️', color: '#f59e0b' },
@@ -87,8 +35,6 @@ const EVENT_CATEGORIES = [
   { value: 'sport', label: 'Sport', labelEn: 'Sport', labelDe: 'Sport', icon: '⚽', color: '#10b981' },
   { value: 'other', label: 'Autre', labelEn: 'Other', labelDe: 'Andere', icon: '📅', color: '#6b7280' },
 ];
-
-// REMINDER_OPTIONS est généré dynamiquement dans le composant via useTranslation()
 
 // Boutons icônes pour les modaux
 const ModalIconButton = ({
@@ -128,26 +74,23 @@ interface CalendarScreenProps {
 export default function CalendarScreen({ onNavigate, onPrevious, onNext }: CalendarScreenProps) {
   const { t, i18n } = useTranslation();
   const { isDark } = useTheme();
-  const REMINDER_OPTIONS = [
-    { value: '5', label: t('calendar.reminder5min') },
-    { value: '15', label: t('calendar.reminder15min') },
-    { value: '30', label: t('calendar.reminder30min') },
-    { value: '60', label: t('calendar.reminder1h') },
-    { value: '120', label: t('calendar.reminder2h') },
-    { value: '1440', label: t('calendar.reminder1d') },
-    { value: '10080', label: t('calendar.reminder1w') },
-  ];
-  const styles = getStyles(isDark);
+  const styles = useMemo(() => getStyles(isDark), [isDark]);
   const { user } = useAuth();
-  const { activeFamilyId: ctxFamilyId } = useFamily();
+  const { activeFamilyId: ctxFamilyId, isReady, isCircleTransitioning } = useFamily();
+  const eventQueryClient = useQueryClient();
+  const isRestoring = useIsRestoring();
+  const scopeGuard = useRef(createRequestCalendarScopeGuard()).current;
+  const scopeToken = scopeGuard.update(requestCalendarScope(user?.id, ctxFamilyId, isReady, isCircleTransitioning));
+  useEffect(() => () => { scopeGuard.update(null); }, [scopeGuard]);
   const { hasPremium, isTrialActive } = useSubscription();
   const isFree = !hasPremium && !isTrialActive;
   const { data: families } = trpc.family.list.useQuery();
   const activeFamily = ctxFamilyId ? (families as any[])?.find((f: any) => f.id === ctxFamilyId) ?? families?.[0] : families?.[0];
-  const { data: familyMembers = [] } = trpc.family.members.useQuery(
-    { familyId: activeFamily?.id || 0 },
-    { enabled: !!activeFamily }
+  const familyMembersQuery = trpc.family.members.useQuery(
+    { familyId: ctxFamilyId || 0 },
+    { enabled: !!scopeToken }
   );
+  const familyMembers = familyMembersQuery.data || [];
   // Le carrousel conserve brièvement les pages voisines montées lors d’un changement
   // de cercle. Cette liste protège le filtre Calendrier d’une réponse transitoire
   // contenant le même compte dans l’ancien et le nouveau cercle.
@@ -162,6 +105,9 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
   }, [familyMembers]);
   const getMemberById = (userId: number | null | undefined) =>
     userId ? uniqueFamilyMembers.find((member: any) => member.id === userId) || null : null;
+  const memberById = useMemo(() => new Map(uniqueFamilyMembers.map((member: any) => [member.id, member])), [uniqueFamilyMembers]);
+  const participantMembersReady = !!scopeToken && familyMembersQuery.isSuccess && !familyMembersQuery.isFetching && !familyMembersQuery.isPlaceholderData;
+  const participantMembers = participantMembersReady ? activeParticipantMembers(uniqueFamilyMembers) : [];
   // Rappel par défaut depuis les préférences utilisateur
   const { data: userSettings } = (trpc.settings as any).get?.useQuery?.(undefined) || { data: null };
   const defaultReminderMinutes = (userSettings as any)?.eventReminderMinutes ?? 15;
@@ -172,12 +118,29 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
   const [createModalOpen, setCreateModalOpen] = useState(false);
   const [editModalOpen, setEditModalOpen] = useState(false);
   const [dropdownModalOpen, setDropdownModalOpen] = useState(false);
+  const [retainDropdownContent, setRetainDropdownContent] = useState(false);
+  const showDropdownContent = dropdownModalOpen || retainDropdownContent;
   const [filterModalOpen, setFilterModalOpen] = useState(false);
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [subscribeModalOpen, setSubscribeModalOpen] = useState(false);
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [subscribeUrl, setSubscribeUrl] = useState('');
-  const [selectedEvent, setSelectedEvent] = useState<any>(null);
+  const [eventSnapshot, setSelectedEvent] = useState<any>(null);
+  const eventOpening = useRef<any>(null);
+  const eventOpeningSequence = useRef(0);
+  const editCleanupTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const eventActionOrigins = useRef(new WeakMap<object, any>()).current;
+  const createOpening = useRef<any>(null);
+  const [createParticipantIds, setCreateParticipantIds] = useState<number[]>([]);
+  useEffect(() => {
+    if (createModalOpen && !createOpening.current && scopeToken) {
+      createOpening.current = { origin: scopeToken };
+      setCreateParticipantIds([scopeToken.userId]);
+    } else if (createModalOpen && createOpening.current && !scopeGuard.isCurrent(createOpening.current.origin)) {
+      createOpening.current = null; setCreateParticipantIds([]); setCreateModalOpen(false);
+    }
+    if (!createModalOpen) { createOpening.current = null; setCreateParticipantIds([]); }
+  }, [createModalOpen, scopeToken]);
   const [googleCalendarModal, setGoogleCalendarModal] = useState(false);
   const [googleCalendars, setGoogleCalendars] = useState<any[]>([]);
   const [googleCalendarLoading, setGoogleCalendarLoading] = useState(false);
@@ -284,6 +247,33 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
   const [calendarMenuVisible, setCalendarMenuVisible] = useState(false);
   const [icsUrlCopied, setIcsUrlCopied] = useState(false);
 
+  // Horloge purement locale : minute, minuit et retour au premier plan, sans réseau.
+  const [calendarNow, setCalendarNow] = useState(() => new Date());
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const stop = () => { if (timer !== undefined) clearTimeout(timer); };
+    const tick = () => {
+      setCalendarNow(new Date());
+      timer = setTimeout(tick, 60000 - (Date.now() % 60000));
+    };
+    if (AppState.currentState !== 'background' && AppState.currentState !== 'inactive') tick();
+    const subscription = AppState.addEventListener('change', state => {
+      stop();
+      if (state === 'active') tick();
+    });
+    return () => { stop(); subscription.remove(); };
+  }, []);
+
+  // Garder les enfants durant le fade natif, puis éviter leurs cartes cachées.
+  useEffect(() => {
+    if (dropdownModalOpen) {
+      setRetainDropdownContent(true);
+      return;
+    }
+    const timer = setTimeout(() => setRetainDropdownContent(false), 300);
+    return () => clearTimeout(timer);
+  }, [dropdownModalOpen]);
+
   // Export ICS — récupérer le token existant ou en générer un
   const { data: exportTokenData, refetch: refetchExportToken } = (trpc as any).calendar?.getExportToken?.useQuery(
     undefined,
@@ -345,13 +335,17 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
   const loadViewMode = async () => {
     try {
       const saved = await AsyncStorage.getItem('calendar_view_mode');
-      if (saved) setViewMode(saved as any);
+      if (saved) {
+        if (saved === 'agenda') setCalendarNow(new Date());
+        setViewMode(saved as any);
+      }
     } catch {}
   };
 
   const saveViewMode = async (mode: 'month' | 'week' | 'day' | 'agenda') => {
     // La vue doit changer avant toute écriture disque : AsyncStorage est une
     // préférence de confort, jamais une condition d’affichage.
+    if (mode === 'agenda') setCalendarNow(new Date());
     setViewMode(mode);
     void AsyncStorage.setItem('calendar_view_mode', mode).catch(() => {});
   };
@@ -396,37 +390,69 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
         copyToCacheDirectory: true});
       if (result.canceled) return;
       setIsImporting(true);
-      const file = result.assets[0];
+      const file = result.assets?.[0];
+      if (!file || typeof file.uri !== 'string' || !file.uri.trim()) {
+        throw new Error('ICS file unavailable');
+      }
       const response = await fetch(file.uri);
+      if (response.ok === false) throw new Error('ICS file read failed');
       const icsContent = await response.text();
       const eventsToImport = parseICS(icsContent);
+      if (eventsToImport.length === 0) {
+        setImportModalOpen(false);
+        Alert.alert(
+          t('calendar.importEmptyTitle'),
+          t('calendar.importEmptyMessage', { count: 0 }),
+          [{ text: 'OK' }]
+        );
+        return;
+      }
       let successCount = 0;
+      let failedCount = 0;
       for (const event of eventsToImport) {
         try {
           // skipNotification=true : pas de notif individuelle par événement
           await createEvent.mutateAsync({ ...event, skipNotification: true });
           successCount++;
-        } catch {}
+        } catch {
+          failedCount++;
+        }
       }
-      setIsImporting(false);
       setImportModalOpen(false);
-      refetch();
-      // Notification groupée unique à la fin de l'import
+      const resultKind = successCount === 0 ? 'Failed' : failedCount > 0 ? 'Partial' : 'Success';
+      const resultTitle = t(`calendar.import${resultKind}Title`);
+      const resultMessage = t(`calendar.import${resultKind}Message`, { count: successCount, failedCount });
+      // Le bilan ne dépend ni de la revalidation ni de la notification groupée.
+      Alert.alert(resultTitle, resultMessage, [{ text: 'OK' }]);
       if (successCount > 0) {
-        trpc.notifications.createForSelf.mutate({
-          type: 'event_created',
-          title: t('calendar.importSuccessTitle') || 'Import ICS terminé',
-          message: t('calendar.importSuccessMessage', { count: successCount }) || `${successCount} événement(s) importé(s) avec succès.`,
-        }).catch(() => {});
+        try {
+          void Promise.resolve(refetch()).catch(() => {
+            console.warn('ICS import refresh unavailable');
+          });
+        } catch {
+          console.warn('ICS import refresh unavailable');
+        }
+        // Une seule notification, sans attendre le réseau et sans modifier le bilan.
+        try {
+          void Promise.resolve(createImportNotification.mutateAsync({
+            type: 'event_created',
+            title: resultTitle,
+            message: resultMessage,
+          })).catch(() => {
+            console.warn('ICS import notification unavailable');
+          });
+        } catch {
+          console.warn('ICS import notification unavailable');
+        }
       }
+    } catch {
       Alert.alert(
-        t('calendar.importSuccessTitle') || 'Import réussi',
-        `${successCount} événement(s) importé(s).`,
+        t('calendar.importReadErrorTitle'),
+        t('calendar.importReadErrorMessage', { count: 0 }),
         [{ text: 'OK' }]
       );
-    } catch (error) {
+    } finally {
       setIsImporting(false);
-      Alert.alert('Erreur', "Impossible d'importer le fichier.", [{ text: 'OK' }]);
     }
   };
 
@@ -506,6 +532,13 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
     recurrence: 'none',
     reminder: defaultReminderStr,
     isPrivate: false});
+  const [participantIds, setParticipantIds] = useState<number[] | null>(null);
+  const participantDraft = useRef<any>({ opening: null, ids: null, dirty: false });
+  const handleParticipantChange = (ids: number[]) => {
+    if (!scopeGuard.isCurrent(eventOpening.current?.origin) || participantDraft.current.opening !== eventOpening.current || eventParticipantsReadOnly(selectedEvent)) return;
+    participantDraft.current = { opening: eventOpening.current, ids: normalizeParticipantUserIds(ids), dirty: true };
+    setParticipantIds(participantDraft.current.ids);
+  };
   // Pickers date/heure
   const [eventDate, setEventDate] = useState(new Date());
   const [startTimeDate, setStartTimeDate] = useState(() => { const d = new Date(); d.setHours(9, 0, 0, 0); return d; });
@@ -517,7 +550,6 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
   const [tempTimeValue, setTempTimeValue] = useState(new Date());
   const [timePickerTarget, setTimePickerTarget] = useState<'start' | 'end'>('start');
   const [showCategoryDropdown, setShowCategoryDropdown] = useState(false);
-  const [showReminderDropdown, setShowReminderDropdown] = useState(false);
   const [showRecurrenceDropdown, setShowRecurrenceDropdown] = useState(false);
 
   // Met à jour le rappel par défaut quand les settings arrivent (userSettings est null au montage)
@@ -560,35 +592,50 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
   const eventsQuery = trpc.events.list.useQuery(undefined, { refetchOnWindowFocus: false });
 
   const isLoadingEvents = eventsQuery.isLoading;
-  const events = (eventsQuery.data || []).map((e: any) => ({
-    ...e,
-    // Les dates en base sont en heure locale (Europe/Zurich) — NE PAS ajouter 'Z' (qui forcerait UTC +2h)
-    startTime: e.startDate || '',
-    endTime: e.endDate || ''}));
+  const eventsAuthoritative = eventsQuery.isSuccess && !eventsQuery.isFetching && !eventsQuery.isPlaceholderData && Array.isArray(eventsQuery.data);
+  const eventScopeCurrent = scopeGuard.isCurrent(eventOpening.current?.origin);
+  const selectedEvent = resolveScopedSelection(eventSnapshot, eventsQuery.data, eventsAuthoritative && !isRestoring, eventScopeCurrent);
+  const eventActionable = !!selectedEvent && eventScopeCurrent && eventsAuthoritative && !isRestoring;
+  useEffect(() => {
+    if (eventSnapshot && !selectedEvent && eventOpening.current) closeEditModal();
+  }, [scopeToken, selectedEvent, eventSnapshot]);
+  // Late legacy projection may fill an untouched unknown draft exactly once.
+  useEffect(() => {
+    const draft = participantDraft.current;
+    if (!eventActionable || draft.opening !== eventOpening.current || draft.dirty || draft.ids !== null) return;
+    const ids = getEventParticipantIds(selectedEvent);
+    if (ids !== null) { participantDraft.current = { ...draft, ids }; setParticipantIds(ids); }
+  }, [eventActionable, selectedEvent]);
+  const participantsReadOnly = eventParticipantsReadOnly(selectedEvent);
+  const editParticipantMembers = formData.isPrivate && selectedEvent?.userId === scopeToken?.userId
+    ? [{ ...user, status: 'active' }] : participantMembers;
+  const handleEventPrivateChange = () => {
+    if (!eventActionable || participantsReadOnly) return;
+    const value = !formData.isPrivate;
+    setFormData(previous => ({ ...previous, isPrivate: value }));
+    if (value) handleParticipantChange([selectedEvent.userId]);
+  };
+  useEffect(() => () => { if (editCleanupTimer.current) clearTimeout(editCleanupTimer.current); }, []);
+  const preparedEvents = useMemo(
+    () => prepareCalendarEvents(eventsQuery.data || []),
+    [eventsQuery.data, user?.id, ctxFamilyId, activeFamily?.id],
+  );
+  const preparedByEvent = useMemo(
+    () => new Map(preparedEvents.map(prepared => [prepared.event, prepared] as const)),
+    [preparedEvents],
+  );
+  const getEventStart = (event: any) => preparedByEvent.get(event)?.start || parseLocalDate(event.startTime, !!event.isUtc);
+  const getEventEnd = (event: any) => preparedByEvent.get(event)?.end || parseLocalDate(event.endTime, !!event.isUtc);
   const refetch = eventsQuery.refetch;
 
-  // Pré-calcul mémoïsé des événements de la semaine indexés par "YYYY-MM-DD-HH"
-  // Évite 168 appels à parseLocalDate à chaque render de la vue 7 jours
-  const weekEventsByDayHour = useMemo(() => {
-    const map: Record<string, typeof events> = {};
-    if (!events || events.length === 0) return map;
-    const weekStart = startOfWeek(currentDate, { weekStartsOn: 1 });
-    const weekEnd = endOfWeek(currentDate, { weekStartsOn: 1 });
-    const weekDays = eachDayOfInterval({ start: weekStart, end: weekEnd });
-    for (const event of events) {
-      const eventDate = parseLocalDate(event.startTime, !!event.isUtc);
-      for (const day of weekDays) {
-        if (!isEventOnDay(event, day)) continue;
-        const key = `${format(day, 'yyyy-MM-dd')}-${eventDate.getHours().toString().padStart(2, '0')}`;
-        if (!map[key]) map[key] = [];
-        map[key].push(event);
-      }
-    }
-    return map;
-  }, [events, currentDate]);
-
   const createEvent = trpc.events.create.useMutation();
-  const updateEvent = trpc.events.update.useMutation();
+  const createManualEvent = trpc.events.create.useMutation({
+    onMutate: (variables: any) => requestCalendarMutationContext(eventActionOrigins, variables, scopeGuard),
+  });
+  const createImportNotification = (trpc as any).notifications.createForSelf.useMutation();
+  const updateEvent = trpc.events.update.useMutation({
+    onMutate: (variables: any) => requestCalendarMutationContext(eventActionOrigins, variables, scopeGuard),
+  });
   const deleteEvent = trpc.events.delete.useMutation();
 
   // ─── Abonnements calendrier ────────────────────────────────────────────────
@@ -653,9 +700,13 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
   // ─── Sync automatique Apple Calendar au focus (si calendrier connecté) ────────
   useFocusEffect(
     useCallback(() => {
+      const origin = scopeToken;
+      let focused = true;
+      const isCurrent = () => focused && scopeGuard.isCurrent(origin);
       const autoSync = async () => {
+        if (!isCurrent()) return;
         const connected = await getConnectedCalendar();
-        if (!connected) return;
+        if (!connected || !isCurrent()) return;
         // Vérifier si la dernière sync date de plus de 30 minutes
         const lastSync = connected.lastSync ? new Date(connected.lastSync).getTime() : 0;
         const thirtyMinAgo = Date.now() - 30 * 60 * 1000;
@@ -663,14 +714,17 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
         // Lancer une sync silencieuse
         try {
           const granted = await requestCalendarPermissions();
-          if (!granted) return;
+          if (!granted || !isCurrent()) return;
           const startDate = new Date();
           startDate.setMonth(startDate.getMonth() - 1);
           const endDate = new Date();
           endDate.setMonth(endDate.getMonth() + 3);
           const nativeEvents = await importEventsFromNative(connected.calendarId, startDate, endDate);
+          let failedCount = 0;
           for (const ev of nativeEvents) {
+            if (!isCurrent()) return;
             const existingId = await getNativeEventId(ev.id || '');
+            if (!isCurrent()) return;
             if (existingId) continue; // Déjà importé
             try {
               const durationMinutes = Math.round((ev.endDate.getTime() - ev.startDate.getTime()) / (1000 * 60));
@@ -683,16 +737,25 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
                 category: 'other',
                 reminderMinutes: 15,
                 isPrivate: 0,
+                participantUserIds: [origin!.userId],
+                familyId: origin!.familyId,
+                expectedUserId: origin!.userId,
               });
-            } catch {}
+            } catch { failedCount++; }
           }
-          await updateLastSync(connected.calendarId);
-          setConnectedNativeCalendar(await getConnectedCalendar());
+          if (!isCurrent()) return;
+          // Une tentative partielle ne remplace pas le dernier succès : retenter au focus.
+          if (failedCount === 0) await updateLastSync(connected.calendarId);
+          if (!isCurrent()) return;
+          const refreshed = await getConnectedCalendar();
+          if (!isCurrent()) return;
+          setConnectedNativeCalendar(refreshed);
           refetch();
         } catch {}
       };
       autoSync();
-    }, []) // eslint-disable-line react-hooks/exhaustive-deps
+      return () => { focused = false; };
+    }, [scopeToken, scopeGuard, createEvent.mutateAsync, refetch])
   );
 
   const openNativeCalendarPicker = async () => {
@@ -722,6 +785,8 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
   };
 
   const handleImportNativeCalendar = async (calendarId: string) => {
+    const origin = scopeToken;
+    if (!scopeGuard.isCurrent(origin)) return;
     setNativeCalendarImporting(true);
     try {
       const startDate = new Date();
@@ -730,9 +795,12 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
       endDate.setMonth(endDate.getMonth() + 3);
       const nativeEvents = await importEventsFromNative(calendarId, startDate, endDate);
       let successCount = 0;
+      let failedCount = 0;
       for (const ev of nativeEvents) {
+        if (!scopeGuard.isCurrent(origin)) return;
         // Vérifier si cet événement a déjà été importé (mapping IDs)
         const existingFri2planId = await getNativeEventId(ev.id || '');
+        if (!scopeGuard.isCurrent(origin)) return;
         if (existingFri2planId) continue; // Déjà importé, on saute
         try {
           const durationMinutes = Math.round((ev.endDate.getTime() - ev.startDate.getTime()) / (1000 * 60));
@@ -745,15 +813,28 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
             category: 'other',
             reminderMinutes: 15,
             isPrivate: 0,
+            participantUserIds: [origin!.userId],
+            familyId: origin!.familyId,
+            expectedUserId: origin!.userId,
           });
           successCount++;
-        } catch {}
+        } catch { failedCount++; }
+      }
+      if (!scopeGuard.isCurrent(origin)) return;
+      if (failedCount > 0) {
+        if (successCount > 0) refetch();
+        Alert.alert(t('common.error'), t(successCount > 0 ? 'calendar.importPartialMessage' : 'calendar.importFailedMessage', { count: successCount, failedCount }));
+        return;
       }
       // Sauvegarder le calendrier comme "connecté" avec le nom
       const calInfo = nativeCalendars.find(c => c.id === calendarId);
       await saveConnectedCalendar(calendarId, calInfo?.title || 'Calendrier natif');
+      if (!scopeGuard.isCurrent(origin)) return;
       await updateLastSync(calendarId);
-      setConnectedNativeCalendar(await getConnectedCalendar());
+      if (!scopeGuard.isCurrent(origin)) return;
+      const refreshed = await getConnectedCalendar();
+      if (!scopeGuard.isCurrent(origin)) return;
+      setConnectedNativeCalendar(refreshed);
       setNativeCalendarModal(false);
       refetch();
       Alert.alert(
@@ -761,7 +842,7 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
         (t('calendar.nativeCalendarImportSuccess') || '{{count}} événement(s) importé(s) depuis le calendrier natif.').replace('{{count}}', String(successCount))
       );
     } catch (err) {
-      Alert.alert('Erreur', 'Impossible d\'importer les événements.');
+      if (scopeGuard.isCurrent(origin)) Alert.alert('Erreur', 'Impossible d\'importer les événements.');
     } finally {
       setNativeCalendarImporting(false);
     }
@@ -769,10 +850,12 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
 
   // Sync manuelle du calendrier natif connecté
   const handleSyncNativeCalendar = async () => {
-    if (!connectedNativeCalendar) return;
+    const origin = scopeToken;
+    if (!connectedNativeCalendar || !scopeGuard.isCurrent(origin)) return;
     setNativeSyncing(true);
     try {
       const granted = await requestCalendarPermissions();
+      if (!scopeGuard.isCurrent(origin)) return;
       if (!granted) { Alert.alert('Erreur', 'Permission calendrier refusée.'); return; }
       const startDate = new Date();
       startDate.setMonth(startDate.getMonth() - 1);
@@ -780,8 +863,11 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
       endDate.setMonth(endDate.getMonth() + 3);
       const nativeEvents = await importEventsFromNative(connectedNativeCalendar.calendarId, startDate, endDate);
       let newCount = 0;
+      let failedCount = 0;
       for (const ev of nativeEvents) {
+        if (!scopeGuard.isCurrent(origin)) return;
         const existingId = await getNativeEventId(ev.id || '');
+        if (!scopeGuard.isCurrent(origin)) return;
         if (existingId) continue;
         try {
           const durationMinutes = Math.round((ev.endDate.getTime() - ev.startDate.getTime()) / (1000 * 60));
@@ -794,16 +880,28 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
             category: 'other',
             reminderMinutes: 15,
             isPrivate: 0,
+            participantUserIds: [origin!.userId],
+            familyId: origin!.familyId,
+            expectedUserId: origin!.userId,
           });
           newCount++;
-        } catch {}
+        } catch { failedCount++; }
+      }
+      if (!scopeGuard.isCurrent(origin)) return;
+      if (failedCount > 0) {
+        if (newCount > 0) refetch();
+        Alert.alert(t('common.error'), t(newCount > 0 ? 'calendar.importPartialMessage' : 'calendar.importFailedMessage', { count: newCount, failedCount }));
+        return;
       }
       await updateLastSync(connectedNativeCalendar.calendarId);
-      setConnectedNativeCalendar(await getConnectedCalendar());
+      if (!scopeGuard.isCurrent(origin)) return;
+      const refreshed = await getConnectedCalendar();
+      if (!scopeGuard.isCurrent(origin)) return;
+      setConnectedNativeCalendar(refreshed);
       refetch();
       Alert.alert('✓', newCount > 0 ? `${newCount} nouvel(s) événement(s) importé(s).` : 'Calendrier à jour.');
     } catch (err) {
-      Alert.alert('Erreur', 'Impossible de synchroniser le calendrier.');
+      if (scopeGuard.isCurrent(origin)) Alert.alert('Erreur', 'Impossible de synchroniser le calendrier.');
     } finally {
       setNativeSyncing(false);
     }
@@ -881,13 +979,38 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
     }
   };
 
-  const monthStart = startOfMonth(currentDate);
-  const monthEnd = endOfMonth(currentDate);
-  const daysInMonth = eachDayOfInterval({ start: monthStart, end: monthEnd });
-  // Grille complète : du lundi de la première semaine au dimanche de la dernière semaine
-  const calendarGridStart = startOfWeek(monthStart, { weekStartsOn: 1 });
-  const calendarGridEnd = endOfWeek(monthEnd, { weekStartsOn: 1 });
-  const calendarGrid = eachDayOfInterval({ start: calendarGridStart, end: calendarGridEnd });
+  const calendarGrid = useMemo(() => {
+    if (viewMode !== 'month') return [];
+    // Les bords hors mois sont inclus pour que leur clic soit aussi un lookup.
+    const start = startOfWeek(startOfMonth(currentDate), { weekStartsOn: 1 });
+    const end = endOfWeek(endOfMonth(currentDate), { weekStartsOn: 1 });
+    return eachDayOfInterval({ start, end });
+  }, [viewMode, currentDate]);
+  const visibleMonthIndex = useMemo(
+    () => buildCalendarDayIndex(preparedEvents, calendarGrid),
+    [preparedEvents, calendarGrid],
+  );
+  const weekDays = useMemo(() => {
+    if (viewMode !== 'week') return [];
+    return eachDayOfInterval({
+      start: startOfWeek(currentDate, { weekStartsOn: 1 }),
+      end: endOfWeek(currentDate, { weekStartsOn: 1 }),
+    }).map(day => ({ day, key: getCalendarDayKey(day) }));
+  }, [viewMode, currentDate]);
+  const weekIndex = useMemo(
+    () => buildCalendarDayIndex(preparedEvents, weekDays.map(({ day }) => day)),
+    [preparedEvents, weekDays],
+  );
+  const selectedDayKey = getCalendarDayKey(selectedDate);
+  const monthCoversSelectedDay = Object.prototype.hasOwnProperty.call(visibleMonthIndex.byDay, selectedDayKey);
+  const needsSelectedDay = viewMode === 'day' || viewMode === 'month' || showDropdownContent;
+  const selectedDayIndex = useMemo(() => {
+    // Un jour hors grille seulement ; les clics dans le mois ne rescannent rien.
+    return buildCalendarDayIndex(preparedEvents,
+      needsSelectedDay && !monthCoversSelectedDay ? [parseLocalDate(selectedDayKey, false)] : []);
+  }, [preparedEvents, selectedDayKey, monthCoversSelectedDay, needsSelectedDay]);
+  const selectedIndex = monthCoversSelectedDay ? visibleMonthIndex : selectedDayIndex;
+  const selectedDayEvents = selectedIndex.byDay[selectedDayKey] || [];
 
   const onRefresh = async () => {
     setRefreshing(true);
@@ -895,35 +1018,16 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
     setRefreshing(false);
   };
 
-  const getEventsForDate = (date: Date) => {
-    if (!events) return [];
-    let filteredEvents = events;
-    if (viewMode === 'agenda') {
-      filteredEvents = filteredEvents.filter(event => parseLocalDate(event.startTime, !!event.isUtc) >= new Date());
-    } else if (viewMode === 'week') {
-      const weekStart = startOfWeek(currentDate, { weekStartsOn: 1 });
-      const weekEnd = endOfWeek(currentDate, { weekStartsOn: 1 });
-      filteredEvents = filteredEvents.filter(event => {
-        const eventDate = parseLocalDate(event.startTime, !!event.isUtc);
-        return eventDate >= weekStart && eventDate <= weekEnd;
-      });
-    } else {
-      filteredEvents = filteredEvents.filter(event => isEventOnDay(event, date));
-    }
-    if (selectedCategories.length > 0) {
-      filteredEvents = filteredEvents.filter(event => selectedCategories.includes(event.category));
-    }
-    if (selectedMembers.length > 0) {
-      filteredEvents = filteredEvents.filter(event => selectedMembers.includes(event.userId));
-    }
-    return filteredEvents;
-  };
-
   const getCategoryInfo = (categoryValue: string) => {
     return EVENT_CATEGORIES.find(cat => cat.value === categoryValue) || EVENT_CATEGORIES[EVENT_CATEGORIES.length - 1];
   };
 
   const handleCreateEvent = async () => {
+    const opening = createOpening.current;
+    if (!scopeGuard.isCurrent(opening?.origin) || createManualEvent.isPending) return;
+    if (!participantMembersReady || !validateParticipantSelection(createParticipantIds, participantMembers, opening.origin.userId, formData.isPrivate)) {
+      Alert.alert(t('common.error'), t('eventParticipants.required')); return;
+    }
     try {
       const dateStr = format(eventDate, 'yyyy-MM-dd');
       const startDateTime = new Date(`${dateStr}T${format(startTimeDate, 'HH:mm')}:00`);
@@ -943,6 +1047,9 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
         reminderMinutes: parseInt(formData.reminder),
         isPrivate: formData.isPrivate ? 1 : 0,
         isUtc: 1,
+        participantUserIds: normalizeParticipantUserIds(createParticipantIds),
+        familyId: opening.origin.familyId,
+        expectedUserId: opening.origin.userId,
       };
       const optimisticId = -Date.now();
       const optimisticEvent = {
@@ -950,6 +1057,7 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
         familyId: activeFamily?.id,
         userId: user?.id,
         ...payload,
+        ...participantSelectionProjection(null, payload.participantUserIds, memberById),
         endDate: endDateUtc,
         createdAt: new Date().toISOString(),
         optimistic: true,
@@ -960,14 +1068,17 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
       ]);
       setCreateModalOpen(false);
       resetForm();
-      createEvent.mutate(payload, {
+      eventActionOrigins.set(payload, opening);
+      createManualEvent.mutate(payload, {
         onSuccess: (result) => {
+          if (!scopeGuard.isCurrent(opening.origin)) return;
           calendarUtils.events.list.setData(undefined, (previous: any[] | undefined) => previous?.map(event =>
             event.id === optimisticId ? { ...event, id: result.eventId, optimistic: false } : event,
           ));
-          calendarUtils.events.list.invalidate();
+          void revalidateEvents(opening.origin);
         },
         onError: (error: any) => {
+          if (!scopeGuard.isCurrent(opening.origin)) return;
           calendarUtils.events.list.setData(undefined, (previous: any[] | undefined) => previous?.filter(event => event.id !== optimisticId));
           Alert.alert('Erreur', error?.message || 'Impossible de créer l’événement.');
         },
@@ -978,7 +1089,18 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
   };
 
   const handleUpdateEvent = async () => {
-    if (!selectedEvent) return;
+    if (!scopeGuard.isCurrent(eventOpening.current?.origin) || !eventActionable || updateEvent.isPending || deleteEvent.isPending) return;
+    const opening = eventOpening.current;
+    const origin = opening.origin;
+    const eventId = selectedEvent.id;
+    const draft = participantDraft.current;
+    const replaceParticipants = draft.opening === opening && draft.dirty && !eventParticipantsReadOnly(selectedEvent);
+    if (draft.opening === opening && draft.ids !== null && !draft.ids.length && !eventParticipantsReadOnly(selectedEvent)) {
+      Alert.alert(t('common.error'), t('eventParticipants.required')); return;
+    }
+    if (replaceParticipants && (!participantMembersReady || !validateParticipantSelection(draft.ids, editParticipantMembers, selectedEvent.userId, formData.isPrivate))) {
+      Alert.alert(t('common.error'), t('eventParticipants.required')); return;
+    }
     try {
       const dateStr = format(eventDate, 'yyyy-MM-dd');
       const startDateTime = new Date(`${dateStr}T${format(startTimeDate, 'HH:mm')}:00`);
@@ -989,7 +1111,7 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
       const endDateUtc = endDateTime.toISOString().slice(0, 19).replace('T', ' ');
       const isExternallyManagedEvent = Boolean(selectedEvent.icalUid || selectedEvent.calendarSubscriptionId || selectedEvent.syncedCalendarId);
       const payload = {
-        eventId: selectedEvent.id,
+        eventId,
         title: formData.title,
         description: formData.description,
         startDate: startDateUtc,
@@ -1000,17 +1122,39 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
         reminderMinutes: parseInt(formData.reminder),
         isPrivate: formData.isPrivate ? 1 : 0,
         isUtc: 1,
+        familyId: origin.familyId,
+        expectedUserId: origin.userId,
+        ...(replaceParticipants ? { participantUserIds: normalizeParticipantUserIds(draft.ids) } : {}),
       };
-      const previousEvents = calendarUtils.events.list.getData(undefined);
-      calendarUtils.events.list.setData(undefined, (previous: any[] | undefined) => previous?.map(event =>
-        event.id === selectedEvent.id ? { ...event, ...payload, endDate: endDateUtc } : event,
-      ));
-      closeEditModal();
+      const previousEvent = calendarUtils.events.list.getData(undefined)?.find((event: any) => event.id === eventId);
+      if (!previousEvent || !scopeGuard.isCurrent(origin) || eventOpening.current !== opening) return;
+      let optimisticEvent: any;
+      calendarUtils.events.list.setData(undefined, (previous: any[] | undefined) => previous?.map(event => {
+        if (event.id !== eventId) return event;
+        optimisticEvent = { ...event, ...payload, ...(replaceParticipants ? participantSelectionProjection(event, draft.ids, memberById) : {}), endDate: endDateUtc };
+        return optimisticEvent;
+      }));
+      // Capture the actual cache object (TanStack may structurally share data).
+      optimisticEvent = calendarUtils.events.list.getData(undefined)?.find((event: any) => event.id === eventId);
+      const optimisticRevision = eventQueryClient.getQueryState(calendarUtils.events.list.queryOptions(undefined).queryKey)?.dataUpdateCount;
+      const closedOpening = closeEditModal();
+      eventActionOrigins.set(payload, opening);
       updateEvent.mutate(payload, {
-        onSuccess: () => calendarUtils.events.list.invalidate(),
-        onError: (error: any) => {
-          calendarUtils.events.list.setData(undefined, previousEvents);
-          Alert.alert(t('common.error'), error?.message || t('calendar.saveError'));
+        onSuccess: async () => {
+          if (!scopeGuard.isCurrent(origin)) return;
+          await revalidateEvents(origin);
+        },
+        onError: async (error: any) => {
+          if (!scopeGuard.isCurrent(origin)) return;
+          if (isEventNotFound(error)) {
+            calendarUtils.events.list.setData(undefined, (events: any[] | undefined) => events?.filter(event => event.id !== eventId));
+            if (eventOpening.current?.eventId === eventId) closeEditModal();
+          } else {
+            const revision = eventQueryClient.getQueryState(calendarUtils.events.list.queryOptions(undefined).queryKey)?.dataUpdateCount;
+            if (revision === optimisticRevision) calendarUtils.events.list.setData(undefined, (events: any[] | undefined) => rollbackEventUpdate(events, previousEvent, optimisticEvent));
+          }
+          if (!isEventNotFound(error) && eventOpeningSequence.current === closedOpening) Alert.alert(t('common.error'), error?.message || t('calendar.saveError'));
+          await revalidateEvents(origin);
         },
       });
     } catch (error) {
@@ -1021,7 +1165,10 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
   };
 
   const handleDeleteEvent = () => {
-    if (!selectedEvent) return;
+    if (!scopeGuard.isCurrent(eventOpening.current?.origin) || !eventActionable || updateEvent.isPending || deleteEvent.isPending) return;
+    const opening = eventOpening.current;
+    const origin = opening.origin;
+    const eventId = selectedEvent.id;
     const isRecurringSeries = hasNativeRecurrence(selectedEvent);
     Alert.alert(
       isRecurringSeries ? t('calendar.deleteSeriesTitle') : t('calendar.deleteEventTitle'),
@@ -1034,14 +1181,29 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
           text: t('common.delete'),
           style: 'destructive',
           onPress: () => {
-            const previousEvents = calendarUtils.events.list.getData(undefined);
-            calendarUtils.events.list.setData(undefined, (previous: any[] | undefined) => previous?.filter(event => event.id !== selectedEvent.id));
-            closeEditModal();
-            deleteEvent.mutate({ eventId: selectedEvent.id }, {
-              onSuccess: () => calendarUtils.events.list.invalidate(),
-              onError: (error: any) => {
-                calendarUtils.events.list.setData(undefined, previousEvents);
-                Alert.alert(t('common.error'), error?.message || t('calendar.deleteError'));
+            if (!scopeGuard.isCurrent(origin) || eventOpening.current !== opening || updateEvent.isPending || deleteEvent.isPending) return;
+            const previousEvent = calendarUtils.events.list.getData(undefined)?.find((event: any) => event.id === eventId);
+            if (!previousEvent) { closeEditModal(); void revalidateEvents(origin); return; }
+            calendarUtils.events.list.setData(undefined, (previous: any[] | undefined) => previous?.filter(event => event.id !== eventId));
+            const optimisticList = calendarUtils.events.list.getData(undefined);
+            const optimisticRevision = eventQueryClient.getQueryState(calendarUtils.events.list.queryOptions(undefined).queryKey)?.dataUpdateCount;
+            const closedOpening = closeEditModal();
+            deleteEvent.mutate({ eventId }, {
+              onSuccess: async () => {
+                if (!scopeGuard.isCurrent(origin)) return;
+                await revalidateEvents(origin);
+              },
+              onError: async (error: any) => {
+                if (!scopeGuard.isCurrent(origin)) return;
+                if (isEventNotFound(error)) {
+                  calendarUtils.events.list.setData(undefined, (events: any[] | undefined) => events?.filter(event => event.id !== eventId));
+                  if (eventOpening.current?.eventId === eventId) closeEditModal();
+                } else {
+                  const revision = eventQueryClient.getQueryState(calendarUtils.events.list.queryOptions(undefined).queryKey)?.dataUpdateCount;
+                  if (revision === optimisticRevision) calendarUtils.events.list.setData(undefined, (events: any[] | undefined) => rollbackEventDelete(events, previousEvent, optimisticList));
+                }
+                if (!isEventNotFound(error) && eventOpeningSequence.current === closedOpening) Alert.alert(t('common.error'), error?.message || t('calendar.deleteError'));
+                await revalidateEvents(origin);
               },
             });
           },
@@ -1052,69 +1214,79 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
 
   const resetForm = () => {
     setFormData({ title: '', description: '', startTime: '09:00', endTime: '10:00', category: 'other', recurrence: 'none', reminder: defaultReminderStr, isPrivate: false });
+    participantDraft.current = { opening: null, ids: null, dirty: false }; setParticipantIds(null);
     const now = new Date();
     setEventDate(selectedDate);
     const s = new Date(selectedDate); s.setHours(9, 0, 0, 0); setStartTimeDate(s);
     const e = new Date(selectedDate); e.setHours(10, 0, 0, 0); setEndTimeDate(e);
     setShowDatePicker(false); setShowTimePicker(false);
-    setShowCategoryDropdown(false); setShowReminderDropdown(false); setShowRecurrenceDropdown(false);
+    setShowCategoryDropdown(false); setShowRecurrenceDropdown(false);
   };
 
   // La fermeture doit rendre le calendrier tout de suite. Le reset du formulaire
   // est volontairement différé pour ne pas bloquer l’animation native de la modale.
+  const revalidateEvents = (origin: any) => reconcileRequestCalendar(
+    calendarUtils, origin, (token: any) => scopeGuard.isCurrent(token), { eventsOnly: true },
+  );
   const closeEditModal = () => {
+    const closedOpening = ++eventOpeningSequence.current;
+    eventOpening.current = null;
     setEditModalOpen(false);
-    setTimeout(() => {
+    if (editCleanupTimer.current) clearTimeout(editCleanupTimer.current);
+    editCleanupTimer.current = setTimeout(() => {
+      if (eventOpeningSequence.current !== closedOpening) return;
+      editCleanupTimer.current = null;
       setSelectedEvent(null);
       resetForm();
     }, 260);
+    return closedOpening;
   };
 
   const openEditModal = (event: any) => {
+    if (!scopeGuard.isCurrent(scopeToken)) return;
+    // Seul le Calendrier intime de l'auteur suit l'utilisateur entre ses cercles.
+    const isOwnIntimateEvent = (event.isPrivate === 1 || event.isPrivate === true) && event.userId === scopeToken.userId;
+    if (event.familyId != null && event.familyId !== scopeToken.familyId && !isOwnIntimateEvent) return;
+    if (eventsAuthoritative && !isRestoring && !eventsQuery.data?.some((row: any) => row.id === event.id)) return;
+    if (editCleanupTimer.current) { clearTimeout(editCleanupTimer.current); editCleanupTimer.current = null; }
+    const opening = { origin: scopeToken, eventId: event.id, opening: ++eventOpeningSequence.current };
+    eventOpening.current = opening;
+    const currentEvent = eventsQuery.data?.find((row: any) => row.id === event.id) || event;
+    const ids = getEventParticipantIds(currentEvent);
+    participantDraft.current = { opening, ids, dirty: false }; setParticipantIds(ids);
     setSelectedEvent(event);
     setEditModalOpen(true);
-    // Ouvre immédiatement la modale ; les champs se remplissent au frame suivant.
-    // Cela évite que les calculs de date retardent son apparition perceptible.
+    // Open immediately, then fill the fields at the next frame, guarded against
+    // a closed/reopened detail or an account/circle transition.
     requestAnimationFrame(() => {
-    const startTime = parseLocalDate(event.startTime, !!event.isUtc);
-    const endTime = parseLocalDate(event.endTime, !!event.isUtc);
-    setEventDate(startTime);
-    setStartTimeDate(startTime);
-    setEndTimeDate(endTime);
-    setFormData({
-      title: event.title,
-      description: event.description || '',
-      startTime: format(startTime, 'HH:mm'),
-      endTime: format(endTime, 'HH:mm'),
-      category: event.category || 'other',
-      recurrence: event.recurrence || 'none',
-      reminder: (event.reminderMinutes ?? event.reminder)?.toString() || defaultReminderStr,
-      isPrivate: event.isPrivate || false});
+      if (!scopeGuard.isCurrent(opening.origin) || eventOpening.current !== opening) return;
+      const startTime = parseLocalDate(event.startTime, !!event.isUtc);
+      const endTime = parseLocalDate(event.endTime, !!event.isUtc);
+      setEventDate(startTime);
+      setStartTimeDate(startTime);
+      setEndTimeDate(endTime);
+      setFormData({
+        title: event.title,
+        description: event.description || '',
+        startTime: format(startTime, 'HH:mm'),
+        endTime: format(endTime, 'HH:mm'),
+        category: event.category || 'other',
+        recurrence: event.recurrence || 'none',
+        reminder: (event.reminderMinutes ?? event.reminder)?.toString() || defaultReminderStr,
+        isPrivate: event.isPrivate || false});
     });
   };
 
   const selectedDateEvents = useMemo(
-    () => getEventsForDate(selectedDate),
-    [events, selectedDate, viewMode, currentDate, selectedCategories, selectedMembers],
+    () => viewMode === 'month' ? selectedDayEvents.filter(event =>
+      (selectedCategories.length === 0 || selectedCategories.includes(event.category)) &&
+      (selectedMembers.length === 0 || selectedMembers.includes(event.userId))) : [],
+    [viewMode, selectedDayEvents, selectedCategories, selectedMembers],
   );
   const agendaEvents = useMemo(() => {
-    const now = new Date();
-    return (events || [])
-      .map(event => {
-        if (!hasNativeRecurrence(event)) return parseLocalDate(event.startTime, !!event.isUtc) >= now ? event : null;
-        const nextOccurrence = getNextRecurringEventDate(
-          parseLocalDate(event.startTime, !!event.isUtc),
-          event.recurrence,
-          now,
-          event.recurrenceEndDate ? parseLocalDate(event.recurrenceEndDate, !!event.isUtc) : null,
-        );
-        return nextOccurrence ? { ...event, occurrenceStart: nextOccurrence } : null;
-      })
-      .filter(Boolean)
-      .filter(event => selectedCategories.length === 0 || selectedCategories.includes(event.category))
-      .filter(event => selectedMembers.length === 0 || selectedMembers.includes(event.userId))
-      .sort((a, b) => (a.occurrenceStart || parseLocalDate(a.startTime, !!a.isUtc)).getTime() - (b.occurrenceStart || parseLocalDate(b.startTime, !!b.isUtc)).getTime());
-  }, [events, selectedCategories, selectedMembers]);
+    if (viewMode !== 'agenda') return [];
+    return buildCalendarAgenda(preparedEvents, calendarNow, selectedCategories, selectedMembers);
+  }, [viewMode, preparedEvents, calendarNow, selectedCategories, selectedMembers]);
   const hasActiveFilters = selectedCategories.length > 0 || selectedMembers.length > 0;
 
   // ─── Render ────────────────────────────────────────────────────────────────
@@ -1254,13 +1426,13 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
           <>
             {/* Navigation mois : flèches aux extrémités, mois centré */}
             <View style={styles.monthNav}>
-              <TouchableOpacity onPress={() => setCurrentDate(subMonths(currentDate, 1))} style={styles.navArrow} hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
+              <TouchableOpacity onPress={() => setCurrentDate(prev => subMonths(prev, 1))} style={styles.navArrow} hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
                 <Text style={styles.navArrowText}>‹</Text>
               </TouchableOpacity>
               <Text style={styles.monthTitle}>
                 {format(currentDate, 'MMMM yyyy', { locale: getLocale() })}
               </Text>
-              <TouchableOpacity onPress={() => setCurrentDate(addMonths(currentDate, 1))} style={styles.navArrow} hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
+              <TouchableOpacity onPress={() => setCurrentDate(prev => addMonths(prev, 1))} style={styles.navArrow} hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
                 <Text style={styles.navArrowText}>›</Text>
               </TouchableOpacity>
             </View>
@@ -1277,10 +1449,11 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
               <View style={styles.daysGrid}>
                 {calendarGrid.map((day) => {
                   const isCurrentMonth = isSameMonth(day, currentDate);
-                  const dayEvts = isCurrentMonth ? (events || []).filter(e => isEventOnDay(e, day)) : [];
+                  const dayKey = getCalendarDayKey(day);
+                  const dayEvts = isCurrentMonth ? visibleMonthIndex.byDay[dayKey] || [] : [];
                   const hasEvents = dayEvts.length > 0;
                   const isSelected = isSameDay(day, selectedDate);
-                  const isTodayDate = isToday(day);
+                  const isTodayDate = isSameDay(day, calendarNow);
                   // Couleurs des points : utiliser la couleur de l'abonnement si disponible
                   const dotColors = dayEvts.slice(0, 3).map((e: any) => {
                     if (e.calendarSubscriptionId) {
@@ -1300,7 +1473,7 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
                       ]}
                       onPress={() => {
                         setSelectedDate(day);
-                        const dayEvents = (events || []).filter(e => isEventOnDay(e, day));
+                        const dayEvents = visibleMonthIndex.byDay[dayKey] || [];
                         if (dayEvents.length > 0) setDropdownModalOpen(true);
                         else setCreateModalOpen(true);
                       }}
@@ -1353,29 +1526,28 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
                       }
                       return (event as any).color || category.color;
                     })();
-                    const sourceStart = parseLocalDate(event.startTime, !!event.isUtc);
+                    const sourceStart = getEventStart(event);
                     const occurrenceStart = hasNativeRecurrence(event)
                       ? new Date(selectedDate.getFullYear(), selectedDate.getMonth(), selectedDate.getDate(), sourceStart.getHours(), sourceStart.getMinutes(), sourceStart.getSeconds())
                       : sourceStart;
-                    const isEventPast = occurrenceStart < new Date();
+                    const isEventPast = occurrenceStart < calendarNow;
                     return (
                       <TouchableOpacity key={event.id} style={[styles.eventCard, isEventPast && { opacity: 0.6 }]} onPress={() => openEditModal(event)}>
                         <View style={[styles.eventColorBar, { backgroundColor: barColor }]} />
                         <View style={styles.eventCardContent}>
                           <View style={styles.eventHeader}>
                             <Text style={styles.eventIcon}>{category.icon}</Text>
-                            <Text style={styles.eventTime}>{format(parseLocalDate(event.startTime, !!event.isUtc), 'HH:mm')}</Text>
+                            <Text style={styles.eventTime}>{format(sourceStart, 'HH:mm')}</Text>
                             {isEventPast && (
                               <View style={{ backgroundColor: '#9ca3af', paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4, marginLeft: 4 }}>
                                 <Text style={{ color: '#fff', fontSize: 9, fontWeight: '700' }}>{t('calendar.past') || 'Passé'}</Text>
                               </View>
                             )}
                             {event.isPrivate ? <Text style={styles.privateIcon}>🔒</Text> : null}
-                            {!(event as any).calendarSubscriptionId && (event as any).userId && (
-                              <MemberAvatar member={getMemberById((event as any).userId)} size={16} />
-                            )}
+                            <EventParticipantRow event={event} memberById={memberById} size={16} isDark={isDark} />
                           </View>
                           <Text style={styles.eventTitle}>{event.title}</Text>
+                          <EventRequestOrigin event={event} isDark={isDark} />
                           {desc && !isEventPast ? <Text style={styles.eventDescription} numberOfLines={1}>{desc}</Text> : null}
                         </View>
                       </TouchableOpacity>
@@ -1405,8 +1577,8 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
           <View style={styles.agendaContainer}>
             {agendaEvents.length > 0 ? (
               agendaEvents.map((event, index, arr) => {
-                  const eventDate = event.occurrenceStart || parseLocalDate(event.startTime, !!event.isUtc);
-                  const prevEventDate = index > 0 ? (arr[index - 1].occurrenceStart || parseLocalDate(arr[index - 1].startTime, !!arr[index - 1].isUtc)) : null;
+                  const eventDate = event.occurrenceStart || getEventStart(event);
+                  const prevEventDate = index > 0 ? (arr[index - 1].occurrenceStart || getEventStart(arr[index - 1])) : null;
                   const showDateHeader = !prevEventDate || !isSameDay(eventDate, prevEventDate);
                   const category = getCategoryInfo(event.category);
                   const desc = cleanDescription(event.description);
@@ -1415,7 +1587,7 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
                       {showDateHeader && (
                         <View style={styles.agendaDateHeader}>
                           <Text style={styles.agendaDateText}>
-                            {isToday(eventDate) ? t('dashboard.today') || "Aujourd'hui" : format(eventDate, 'EEEE d MMMM yyyy', { locale: getLocale() })}
+                            {isSameDay(eventDate, calendarNow) ? t('dashboard.today') || "Aujourd'hui" : format(eventDate, 'EEEE d MMMM yyyy', { locale: getLocale() })}
                           </Text>
                         </View>
                       )}
@@ -1426,11 +1598,10 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
                             <Text style={styles.agendaEventIcon}>{category.icon}</Text>
                             <Text style={styles.agendaEventTime}>{format(eventDate, 'HH:mm')}</Text>
                             {event.isPrivate ? <Text style={styles.agendaPrivateIcon}>🔒</Text> : null}
-                            {!(event as any).calendarSubscriptionId && (event as any).userId && (
-                              <MemberAvatar member={getMemberById((event as any).userId)} size={18} />
-                            )}
+                            <EventParticipantRow event={event} memberById={memberById} size={18} isDark={isDark} />
                           </View>
                           <Text style={styles.agendaEventTitle}>{event.title}</Text>
+                          <EventRequestOrigin event={event} isDark={isDark} />
                           {desc ? <Text style={styles.agendaEventDescription}>{desc}</Text> : null}
                         </View>
                       </TouchableOpacity>
@@ -1449,28 +1620,26 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
         {viewMode === 'week' && (
           <View style={styles.weekViewContainer}>
             <View style={styles.weekNav}>
-              <TouchableOpacity onPress={() => setCurrentDate(subWeeks(currentDate, 1))} style={styles.navArrow}>
+              <TouchableOpacity onPress={() => setCurrentDate(prev => subWeeks(prev, 1))} style={styles.navArrow}>
                 <Text style={styles.navArrowText}>‹</Text>
               </TouchableOpacity>
               <Text style={styles.weekNavTitle}>
-                {format(startOfWeek(currentDate, { weekStartsOn: 1 }), 'd MMM', { locale: getLocale() })}
+                {format(weekDays[0].day, 'd MMM', { locale: getLocale() })}
                 {' – '}
-                {format(endOfWeek(currentDate, { weekStartsOn: 1 }), 'd MMM', { locale: getLocale() })}
+                {format(weekDays[6].day, 'd MMM', { locale: getLocale() })}
               </Text>
-              <TouchableOpacity onPress={() => setCurrentDate(addWeeks(currentDate, 1))} style={styles.navArrow}>
+              <TouchableOpacity onPress={() => setCurrentDate(prev => addWeeks(prev, 1))} style={styles.navArrow}>
                 <Text style={styles.navArrowText}>›</Text>
               </TouchableOpacity>
             </View>
             <View style={styles.weekHeader}>
               <View style={styles.weekTimeColumn} />
-              {eachDayOfInterval({
-                start: startOfWeek(currentDate, { weekStartsOn: 1 }),
-                end: endOfWeek(currentDate, { weekStartsOn: 1 })}).map(day => (
+              {weekDays.map(({ day }) => (
                 <View key={day.toString()} style={styles.weekDayHeader}>
-                  <Text style={[styles.weekDayName, isToday(day) && styles.weekDayNameToday]}>
+                  <Text style={[styles.weekDayName, isSameDay(day, calendarNow) && styles.weekDayNameToday]}>
                     {format(day, 'EEE', { locale: getLocale() })}
                   </Text>
-                  <Text style={[styles.weekDayNumber, isToday(day) && styles.weekDayNumberToday]}>
+                  <Text style={[styles.weekDayNumber, isSameDay(day, calendarNow) && styles.weekDayNumberToday]}>
                     {format(day, 'd')}
                   </Text>
                 </View>
@@ -1482,12 +1651,10 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
                   <View style={styles.weekTimeLabel}>
                     <Text style={styles.weekTimeLabelText}>{hour.toString().padStart(2, '0')}h</Text>
                   </View>
-                  {eachDayOfInterval({
-                    start: startOfWeek(currentDate, { weekStartsOn: 1 }),
-                    end: endOfWeek(currentDate, { weekStartsOn: 1 })}).map(day => {
+                  {weekDays.map(({ day, key: dayKey }) => {
                     // Lookup O(1) dans la map pré-calculée au lieu de filtrer tous les événements
-                    const key = `${format(day, 'yyyy-MM-dd')}-${hour.toString().padStart(2, '0')}`;
-                    const hourEvents = weekEventsByDayHour[key] || [];
+                    const key = `${dayKey}-${hour.toString().padStart(2, '0')}`;
+                    const hourEvents = weekIndex.byDayHour[key] || [];
                     return (
                       <View key={day.toString()} style={styles.weekDayColumn}>
                         {hourEvents.map(event => {
@@ -1500,10 +1667,9 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
                             >
                               <Text style={styles.weekEventIcon}>{category.icon}</Text>
                               <Text style={styles.weekEventTitle} numberOfLines={1}>{event.title}</Text>
-                              <Text style={styles.weekEventTime}>{format(parseLocalDate(event.startTime, !!event.isUtc), 'HH:mm')}</Text>
-                              {!(event as any).calendarSubscriptionId && (event as any).userId && (
-                                <MemberAvatar member={getMemberById((event as any).userId)} size={12} />
-                              )}
+                              <Text style={styles.weekEventTime}>{format(getEventStart(event), 'HH:mm')}</Text>
+                              <EventParticipantRow event={event} memberById={memberById} size={12} max={2} isDark={isDark} />
+                              <EventRequestOrigin event={event} isDark={isDark} />
                             </TouchableOpacity>
                           );
                         })}
@@ -1520,22 +1686,19 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
         {viewMode === 'day' && (
           <View style={styles.dayViewContainer}>
             <View style={styles.dayNav}>
-              <TouchableOpacity onPress={() => setSelectedDate(subDays(selectedDate, 1))} style={styles.navArrow}>
+              <TouchableOpacity onPress={() => setSelectedDate(prev => subDays(prev, 1))} style={styles.navArrow}>
                 <Text style={styles.navArrowText}>‹</Text>
               </TouchableOpacity>
               <Text style={styles.dayNavTitle}>
-                {isToday(selectedDate) ? t('dashboard.today') || "Aujourd'hui" : format(selectedDate, 'EEEE d MMMM yyyy', { locale: getLocale() })}
+                {isSameDay(selectedDate, calendarNow) ? t('dashboard.today') || "Aujourd'hui" : format(selectedDate, 'EEEE d MMMM yyyy', { locale: getLocale() })}
               </Text>
-              <TouchableOpacity onPress={() => setSelectedDate(addDays(selectedDate, 1))} style={styles.navArrow}>
+              <TouchableOpacity onPress={() => setSelectedDate(prev => addDays(prev, 1))} style={styles.navArrow}>
                 <Text style={styles.navArrowText}>›</Text>
               </TouchableOpacity>
             </View>
             <ScrollView style={styles.dayTimeline}>
               {Array.from({ length: 24 }, (_, hour) => {
-                const hourEvents = (events || []).filter(event => {
-                  const eventDate = parseLocalDate(event.startTime, !!event.isUtc);
-                  return isEventOnDay(event, selectedDate) && eventDate.getHours() === hour;
-                });
+                const hourEvents = selectedIndex.byDayHour[`${selectedDayKey}-${hour.toString().padStart(2, '0')}`] || [];
                 return (
                   <View key={hour} style={styles.dayTimeSlot}>
                     <View style={styles.dayTimeLabel}>
@@ -1545,8 +1708,8 @@ export default function CalendarScreen({ onNavigate, onPrevious, onNext }: Calen
                       <View style={styles.dayTimeHalfHourLine} />
                       {hourEvents.map(event => {
                         const category = getCategoryInfo(event.category);
-const startT = parseLocalDate(event.startTime, !!event.isUtc);
-        const endT = parseLocalDate(event.endTime, !!event.isUtc);
+                        const startT = getEventStart(event);
+                        const endT = getEventEnd(event);
                         const durationMinutes = (endT.getTime() - startT.getTime()) / (1000 * 60);
                         const eventHeight = Math.max(durationMinutes * 2, 40);
                         const topOffset = startT.getMinutes() * 2;
@@ -1562,10 +1725,9 @@ const startT = parseLocalDate(event.startTime, !!event.isUtc);
                               <Text style={styles.dayEventIcon}>{category.icon}</Text>
                               <Text style={styles.dayEventTitle} numberOfLines={1}>{event.title}</Text>
                               {event.isPrivate ? <Text style={styles.dayEventPrivate}>🔒</Text> : null}
-                              {!(event as any).calendarSubscriptionId && (event as any).userId && (
-                                <MemberAvatar member={getMemberById((event as any).userId)} size={18} />
-                              )}
+                              <EventParticipantRow event={event} memberById={memberById} size={18} isDark={isDark} />
                             </View>
+                            <EventRequestOrigin event={event} isDark={isDark} />
                             {desc && durationMinutes > 30 ? (
                               <Text style={styles.dayEventDescription} numberOfLines={2}>{desc}</Text>
                             ) : null}
@@ -1600,6 +1762,21 @@ const startT = parseLocalDate(event.startTime, !!event.isUtc);
           <View style={styles.modalContent}>
             <Text style={styles.modalTitle}>{t('common.edit') || 'Modifier'}</Text>
             <ScrollView style={styles.modalForm} keyboardShouldPersistTaps="handled">
+              <Text style={styles.label}>{t('eventParticipants.title')}</Text>
+              <EventParticipantRow event={selectedEvent} memberById={memberById} showNames size={28} isDark={isDark} />
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginVertical: 8 }}>
+                <MemberAvatar member={getMemberById(selectedEvent?.userId)} size={22} />
+                <Text style={styles.label}>{t('eventParticipants.createdBy', { name: getMemberById(selectedEvent?.userId)?.name || t('common.unknown') })}</Text>
+              </View>
+              <EventRequestOrigin event={selectedEvent} isDark={isDark} />
+              {participantsReadOnly ? <Text style={styles.label}>{t('eventParticipants.readOnly')}</Text> : participantIds === null ? (
+                <Text style={styles.label}>{t('eventParticipants.unknown')}</Text>
+              ) : (
+                <EventParticipantPicker members={eventScopeCurrent ? editParticipantMembers : []} selectedIds={eventScopeCurrent ? participantIds || [] : []} onChange={handleParticipantChange}
+                  authorId={selectedEvent?.userId} isPrivate={!!formData.isPrivate} isDark={isDark}
+                  disabled={!eventActionable || participantIds === null || updateEvent.isPending || deleteEvent.isPending}
+                  loading={familyMembersQuery.isLoading || familyMembersQuery.isFetching} unavailable={!participantMembersReady || participantIds === null} />
+              )}
               {/* Titre */}
               <Text style={styles.label}>{t('common.title') || 'Titre'}</Text>
               <TextInput style={styles.input} value={formData.title} onChangeText={text => setFormData(p => ({ ...p, title: text }))} placeholderTextColor={isDark ? '#6b7280' : '#9ca3af'} />
@@ -1646,13 +1823,9 @@ const startT = parseLocalDate(event.startTime, !!event.isUtc);
                 <Text style={styles.dropdownTriggerText}>🕐 {format(endTimeDate, 'HH:mm')}</Text>
               </TouchableOpacity>
               {/* Rappel — Dropdown */}
-              <Text style={styles.label}>{t('calendar.reminder') || 'Rappel'}</Text>
-              <TouchableOpacity style={[styles.input, styles.dropdownTrigger]} onPress={() => setShowReminderDropdown(true)}>
-                <Text style={styles.dropdownTriggerText}>🔔 {REMINDER_OPTIONS.find(o => o.value === formData.reminder)?.label || '15 min'}</Text>
-                <Text style={styles.dropdownChevron}>▼</Text>
-              </TouchableOpacity>
+              <EventReminderField key={eventOpening.current?.opening || 'closed'} value={formData.reminder} onChange={value => setFormData(previous => ({ ...previous, reminder: value }))} isDark={isDark} />
               {/* Privé */}
-              <TouchableOpacity style={styles.checkboxRow} onPress={() => setFormData(p => ({ ...p, isPrivate: !p.isPrivate }))}>
+              <TouchableOpacity style={styles.checkboxRow} disabled={!eventActionable || participantsReadOnly} onPress={handleEventPrivateChange}>
                 <View style={[styles.checkbox, formData.isPrivate && styles.checkboxChecked]}>
                   {formData.isPrivate ? <Text style={styles.checkmark}>✓</Text> : null}
                 </View>
@@ -1696,13 +1869,13 @@ const startT = parseLocalDate(event.startTime, !!event.isUtc);
             )}
             {/* Boutons icônes : Supprimer | Annuler | Sauvegarder */}
             <View style={{ flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 20, paddingVertical: 16 }}>
-              <TouchableOpacity onPress={handleDeleteEvent} style={{ width: 56, height: 56, borderRadius: 28, backgroundColor: '#ef4444', justifyContent: 'center', alignItems: 'center' }}>
+              <TouchableOpacity onPress={handleDeleteEvent} disabled={!eventActionable || deleteEvent.isPending || updateEvent.isPending} style={{ width: 56, height: 56, borderRadius: 28, backgroundColor: '#ef4444', justifyContent: 'center', alignItems: 'center' }}>
                 <Text style={{ fontSize: 24 }}>🗑️</Text>
               </TouchableOpacity>
               <TouchableOpacity onPress={closeEditModal} style={{ width: 56, height: 56, borderRadius: 28, backgroundColor: '#6b7280', justifyContent: 'center', alignItems: 'center' }}>
                 <Text style={{ fontSize: 22, color: '#fff', fontWeight: 'bold' }}>✕</Text>
               </TouchableOpacity>
-              <TouchableOpacity onPress={handleUpdateEvent} style={{ width: 56, height: 56, borderRadius: 28, backgroundColor: '#22c55e', justifyContent: 'center', alignItems: 'center' }}>
+              <TouchableOpacity onPress={handleUpdateEvent} disabled={!eventActionable || deleteEvent.isPending || updateEvent.isPending} style={{ width: 56, height: 56, borderRadius: 28, backgroundColor: '#22c55e', justifyContent: 'center', alignItems: 'center' }}>
                 <Text style={{ fontSize: 24 }}>✓</Text>
               </TouchableOpacity>
             </View>
@@ -1712,6 +1885,7 @@ const startT = parseLocalDate(event.startTime, !!event.isUtc);
 
       {/* ── Dropdown événements du jour ── */}
       <Modal visible={dropdownModalOpen} animationType="fade" transparent>
+        {showDropdownContent && (
         <TouchableOpacity style={styles.dropdownOverlay} activeOpacity={1} onPress={() => setDropdownModalOpen(false)}>
           <View style={styles.dropdownContent} onStartShouldSetResponder={() => true}>
             <Text style={styles.dropdownTitle}>
@@ -1721,7 +1895,7 @@ const startT = parseLocalDate(event.startTime, !!event.isUtc);
               <Text style={styles.dropdownAddButtonText}>+ {t('calendar.addEvent') || 'Ajouter'}</Text>
             </TouchableOpacity>
             <ScrollView style={styles.dropdownEventsList}>
-              {(events || []).filter(e => isEventOnDay(e, selectedDate)).map(event => {
+              {selectedDayEvents.map(event => {
                 const category = getCategoryInfo(event.category);
                 const desc = cleanDescription(event.description);
                 // Couleur barre : abonnement > couleur event > catégorie
@@ -1733,14 +1907,15 @@ const startT = parseLocalDate(event.startTime, !!event.isUtc);
                   return (event as any).color || category.color;
                 })();
                 const isImported = !!(event as any).calendarSubscriptionId;
-                const isDropPast = parseLocalDate(event.startTime, !!event.isUtc) < new Date();
+                const sourceStart = getEventStart(event);
+                const isDropPast = sourceStart < calendarNow;
                 return (
                   <TouchableOpacity key={event.id} style={[styles.dropdownEventCard, isDropPast && { opacity: 0.6 }]} onPress={() => { setDropdownModalOpen(false); openEditModal(event); }}>
                     <View style={[styles.dropdownEventColorBar, { backgroundColor: dropBarColor }]} />
                     <View style={styles.dropdownEventContent}>
                       <View style={styles.dropdownEventHeader}>
                         <Text style={styles.dropdownEventIcon}>{category.icon}</Text>
-                        <Text style={styles.dropdownEventTime}>{format(parseLocalDate(event.startTime, !!event.isUtc), 'HH:mm')}</Text>
+                        <Text style={styles.dropdownEventTime}>{format(sourceStart, 'HH:mm')}</Text>
                         {isDropPast && (
                           <View style={{ backgroundColor: '#9ca3af', paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4, marginLeft: 4 }}>
                             <Text style={{ color: '#fff', fontSize: 9, fontWeight: '700' }}>{t('calendar.past') || 'Passé'}</Text>
@@ -1752,8 +1927,10 @@ const startT = parseLocalDate(event.startTime, !!event.isUtc);
                           </View>
                         )}
                         {event.isPrivate ? <Text style={styles.dropdownPrivateIcon}>🔒</Text> : null}
+                        <EventParticipantRow event={event} memberById={memberById} size={18} isDark={isDark} />
                       </View>
                       <Text style={styles.dropdownEventTitle}>{event.title}</Text>
+                      <EventRequestOrigin event={event} isDark={isDark} />
                       {desc && !isDropPast ? <Text style={styles.dropdownEventDescription} numberOfLines={1}>{desc}</Text> : null}
                     </View>
                   </TouchableOpacity>
@@ -1766,6 +1943,7 @@ const startT = parseLocalDate(event.startTime, !!event.isUtc);
             </View>
           </View>
         </TouchableOpacity>
+        )}
       </Modal>
 
       {/* ── Filtres ── */}
@@ -2127,25 +2305,6 @@ const startT = parseLocalDate(event.startTime, !!event.isUtc);
               >
                 <Text style={styles.pickerOptionText}>{cat.icon} {getCategoryLabel(cat)}</Text>
                 {formData.category === cat.value && <Text style={{ color: cat.color, fontSize: 18 }}>✓</Text>}
-              </TouchableOpacity>
-            ))}
-          </View>
-        </TouchableOpacity>
-      </Modal>
-
-      {/* ── Dropdown Rappel ── */}
-      <Modal visible={showReminderDropdown} animationType="fade" transparent>
-        <TouchableOpacity style={styles.dropdownOverlay} activeOpacity={1} onPress={() => setShowReminderDropdown(false)}>
-          <View style={[styles.dropdownContent, { paddingVertical: 8 }]} onStartShouldSetResponder={() => true}>
-            <Text style={styles.dropdownTitle}>{t('calendar.reminder') || 'Rappel'}</Text>
-            {REMINDER_OPTIONS.map(option => (
-              <TouchableOpacity
-                key={option.value}
-                style={[styles.pickerOption, formData.reminder === option.value && { backgroundColor: isDark ? '#374151' : '#ede9fe' }]}
-                onPress={() => { setFormData(p => ({ ...p, reminder: option.value })); setShowReminderDropdown(false); }}
-              >
-                <Text style={styles.pickerOptionText}>🔔 {option.label}</Text>
-                {formData.reminder === option.value && <Text style={{ color: '#7c3aed', fontSize: 18 }}>✓</Text>}
               </TouchableOpacity>
             ))}
           </View>

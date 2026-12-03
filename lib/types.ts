@@ -27,6 +27,26 @@ export interface Family {
   familyColor?: string;
 }
 
+export interface EventParticipant {
+  id: number;
+  userId: number;
+  name: string | null;
+  status: 'invited' | 'accepted';
+  userColor?: string | null;
+  avatarType?: string | null;
+  avatarValue?: string | null;
+  avatarUrl?: string | null;
+}
+
+export interface EventRequestOrigin {
+  requestId: number;
+  status: 'pending' | 'approved' | 'rejected';
+  requesterUserId: number;
+  requesterName: string | null;
+  approverUserId?: number | null;
+  approverName?: string | null;
+}
+
 export interface Event {
   id: number;
   title: string;
@@ -37,6 +57,11 @@ export interface Event {
   isPrivate: boolean;
   createdBy: number;
   familyId: number;
+  relatedRequestId?: number | null;
+  userId: number; // Canonical immutable author; createdBy remains legacy-compatible.
+  participants?: EventParticipant[]; // Absence means legacy/unknown, not creator-only.
+  participantUserIds?: number[];
+  requestOrigin?: EventRequestOrigin | null;
 }
 
 export interface TaskParticipant {
@@ -130,7 +155,7 @@ export interface Note {
   isPinned?: number | boolean;
   attachments?: string;
   userId: number;
-  familyId: number;
+  familyId: number | null; // Legacy origin unknown: not displayable or mutable.
   authorName?: string;
   createdAt: string;
   updatedAt?: string;
@@ -299,18 +324,21 @@ export type AppRouter = {
     list: {
       query: () => Promise<Event[]>;
     };
+    get: {
+      query: (input: { eventId: number }) => Promise<Event>;
+    };
     countThisMonth: {
       query: () => Promise<{ count: number }>;
       useQuery: (input?: any, opts?: any) => { data: { count: number } | undefined; isLoading: boolean; refetch: () => void };
     };
     create: {
-      mutate: (input: Partial<Event>) => Promise<Event>;
+      mutate: (input: Partial<Event> & { participantUserIds?: number[]; familyId?: number; expectedUserId?: number }) => Promise<Event>;
     };
     update: {
-      mutate: (input: { id: number } & Partial<Event>) => Promise<Event>;
+      mutate: (input: { eventId: number; participantUserIds?: number[]; familyId?: number; expectedUserId?: number } & Partial<Event>) => Promise<Event>;
     };
     delete: {
-      mutate: (input: { id: number }) => Promise<void>;
+      mutate: (input: { eventId: number }) => Promise<void>;
     };
   };
   tasks: {
@@ -606,29 +634,34 @@ export type AppRouter = {
   };
   notes: {
     list: {
-      query: () => Promise<Note[]>;
-      useQuery: (input?: any, opts?: any) => { data: Note[]; isLoading: boolean; refetch: () => void };
+      query: (input: { familyId: number }) => Promise<Note[]>;
+      useQuery: (input: { familyId: number }, opts?: any) => { data: Note[]; isLoading: boolean; refetch: () => void };
+    };
+    get: {
+      query: (input: { familyId: number; noteId: number }) => Promise<Note>;
     };
     create: {
       mutate: (input: {
+        familyId: number;
         title: string;
         content?: string;
-        isPrivate?: boolean;
+        isPrivate?: boolean | 0 | 1;
         attachments?: string;
-      }) => Promise<Note>;
+      }) => Promise<{ noteId: number }>;
     };
     update: {
       mutate: (input: {
+        familyId: number;
         noteId: number;
         title?: string;
         content?: string;
         isPinned?: number;
-        isPrivate?: number;
+        isPrivate?: boolean | 0 | 1;
         attachments?: string;
-      }) => Promise<Note>;
+      }) => Promise<{ success: true }>;
     };
     delete: {
-      mutate: (input: { noteId: number }) => Promise<void>;
+      mutate: (input: { familyId: number; noteId: number }) => Promise<{ success: true }>;
     };
     uploadFile: {
       mutate: (input: { fileName: string; fileData: string; fileType: string }) => Promise<{ url: string; fileName: string; fileType: string }>;
@@ -761,8 +794,12 @@ export type AppRouter = {
       query: (input: { familyId: number }) => Promise<Array<{ userId: number; name: string; totalPoints: number }>>;
     };
     myEarnedRewards: {
-      useQuery: (opts?: any) => any;
-      query: () => Promise<Array<{ id: number; rewardId: number; rewardName: string; pointsCost: number; status: string; claimedAt: string }>>;
+      useQuery: (input?: { familyId: number }, opts?: any) => any;
+      query: (input?: { familyId: number }) => Promise<Array<{
+        id: number; rewardId: number | null; pointsEarned: number; earnedAt: string;
+        rewardName: string | null; rewardDescription: string | null; rewardIcon: string | null;
+        approvedByName: string | null;
+      }>>;
     };
     create: {
       useMutation: (opts?: any) => any;
@@ -799,6 +836,31 @@ export type AppRouter = {
     statistics: {
       useQuery: (opts?: any) => any;
       query: () => Promise<{ totalPoints: number; rank: number; totalMembers: number; badgesEarned: number }>;
+    };
+  };
+  rewardClaims: {
+    listByUser: {
+      useQuery: (input?: { familyId: number }, opts?: any) => any;
+      query: (input?: { familyId: number }) => Promise<Array<{
+        id: number; userId: number; familyId: number; rewardId: number;
+        status: string; claimedAt: string;
+      }>>;
+    };
+    listPending: {
+      useQuery: (input: { familyId: number }, opts?: any) => any;
+      query: (input: { familyId: number }) => Promise<any[]>;
+    };
+    claim: {
+      useMutation: (opts?: any) => any;
+      mutate: (input: { rewardId: number; familyId: number }) => Promise<any>;
+    };
+    approve: {
+      useMutation: (opts?: any) => any;
+      mutate: (input: { claimId: number; reviewComment?: string }) => Promise<any>;
+    };
+    reject: {
+      useMutation: (opts?: any) => any;
+      mutate: (input: { claimId: number; reviewComment?: string }) => Promise<any>;
     };
   };
   members: {
@@ -853,13 +915,15 @@ export type AppRouter = {
         description?: string;
         requestedDate?: Date;
         targetAdminId?: number | null;
-      }) => Promise<{ requestId: number }>;
+        familyId?: number;
+        expectedUserId?: number;
+      }) => Promise<{ requestId: number; eventId?: number; familyId?: number }>;
     };
     review: {
-      mutate: (input: { requestId: number; status: 'approved' | 'rejected'; reviewComment?: string }) => Promise<{ success: boolean }>;
+      mutate: (input: { requestId: number; status: 'approved' | 'rejected'; reviewComment?: string; familyId?: number; expectedUserId?: number }) => Promise<{ success: true; requestId?: number; familyId?: number; deletedEventIds?: number[]; changed?: boolean }>;
     };
     delete: {
-      mutate: (input: { requestId: number }) => Promise<{ success: boolean }>;
+      mutate: (input: { requestId: number; familyId?: number; expectedUserId?: number }) => Promise<{ success: true; requestId?: number; familyId?: number; deletedEventIds?: number[]; changed?: boolean }>;
     };
     addComment: {
       mutate: (input: { requestId: number; message: string }) => Promise<{ success: boolean }>;
